@@ -248,6 +248,7 @@ struct WriteAlertCardView: View {
                 }
                 .buttonStyle(.plain)
                 .help(alert.state == .paused ? "Resume process and dismiss" : "Dismiss")
+                .accessibilityLabel(alert.state == .paused ? "Resume process and dismiss alert" : "Dismiss alert")
             }
 
             Divider()

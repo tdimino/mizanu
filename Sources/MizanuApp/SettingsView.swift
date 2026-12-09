@@ -3,18 +3,50 @@ import MizanuCore
 import SwiftUI
 
 struct SettingsView: View {
+    private enum SettingsTab: Hashable {
+        case general
+        case exclusions
+    }
+
     @Bindable var viewModel: MizanuViewModel
+    @State private var selectedTab: SettingsTab = .general
     @State private var launchState: LaunchAtLoginState = .disabled
     @State private var launchError: String?
     @State private var newMutedProcess: String = ""
     @State private var newIgnoredFolder: String = ""
+    @State private var folderError: String?
 
     private let thresholdPresetsMB: [UInt64] = [50, 100, 250, 500, 1000]
 
     var body: some View {
+        TabView(selection: $selectedTab) {
+            generalTab
+                .tabItem {
+                    Label("General", systemImage: "slider.horizontal.3")
+                }
+                .tag(SettingsTab.general)
+
+            exclusionsTab
+                .tabItem {
+                    Label("Exclusions", systemImage: "bell.slash")
+                }
+                .tag(SettingsTab.exclusions)
+        }
+        .frame(minWidth: 500, idealWidth: 520, minHeight: 460, idealHeight: 500)
+        .onAppear {
+            refreshExternalStates()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshExternalStates()
+        }
+    }
+
+    // MARK: - General Tab
+
+    private var generalTab: some View {
         Form {
-            Section("Activity Alert Threshold") {
-                Picker("Trigger popup when at least this much is written or freed", selection: thresholdMBBinding) {
+            Section {
+                Picker("Alert threshold", selection: thresholdMBBinding) {
                     ForEach(thresholdPresetsMB, id: \.self) { mb in
                         Text(ByteFormatting.formatBytes(mb * 1_000_000)).tag(mb)
                     }
@@ -29,7 +61,7 @@ struct SettingsView: View {
                 if !viewModel.canUseUserNotifications
                     && (viewModel.settings.popupMode == .macOSNotification || viewModel.settings.popupMode == .both)
                 {
-                    Text("macOS Notifications require running the packaged Mizanu.app bundle.")
+                    Label("macOS Notifications require running the packaged Mizanu.app bundle.", systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -51,32 +83,43 @@ struct SettingsView: View {
                     }
                 }
 
-                HStack {
-                    Text("Auto-dismiss HUD after activity finishes")
-                    Spacer()
-                    Stepper(
-                        value: $viewModel.settings.autoDismissSeconds,
-                        in: 0...60,
-                        step: 2
-                    ) {
+                LabeledContent("Auto-dismiss HUD") {
+                    HStack(spacing: 8) {
                         Text(
                             viewModel.settings.autoDismissSeconds == 0
                                 ? "Manual"
-                                : "\(Int(viewModel.settings.autoDismissSeconds))s"
+                                : "\(Int(viewModel.settings.autoDismissSeconds))s after finish"
                         )
+                        .foregroundStyle(.secondary)
                         .monospacedDigit()
+
+                        Stepper(
+                            "",
+                            value: $viewModel.settings.autoDismissSeconds,
+                            in: 0...60,
+                            step: 2
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Auto-dismiss HUD duration in seconds")
                     }
                 }
 
-                HStack(spacing: 8) {
-                    Button("Preview Large Write") {
-                        viewModel.triggerSimulatedAlert()
+                LabeledContent("Test popups") {
+                    HStack(spacing: 8) {
+                        Button("Large Write") {
+                            viewModel.triggerSimulatedAlert()
+                        }
+                        Button("Space Freed") {
+                            viewModel.triggerSimulatedDeletionAlert()
+                        }
                     }
-                    Button("Preview Space Freed") {
-                        viewModel.triggerSimulatedDeletionAlert()
-                    }
-                    Spacer()
                 }
+            } header: {
+                Text("Activity Alerts")
+            } footer: {
+                Text("Shows a popup whenever a process writes or frees at least the threshold amount.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Menu Bar & Storage Warnings") {
@@ -86,29 +129,37 @@ struct SettingsView: View {
                     }
                 }
 
-                HStack {
-                    Text("Warning below")
-                    Spacer()
-                    Stepper(
-                        value: warningPercentBinding,
-                        in: 5...40,
-                        step: 1
-                    ) {
+                LabeledContent("Warning below") {
+                    HStack(spacing: 8) {
                         Text("\(Int(viewModel.settings.lowSpaceWarningPercent))% available")
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
+
+                        Stepper(
+                            "",
+                            value: warningPercentBinding,
+                            in: 5...40,
+                            step: 1
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Low space warning percentage")
                     }
                 }
 
-                HStack {
-                    Text("Critical below")
-                    Spacer()
-                    Stepper(
-                        value: criticalPercentBinding,
-                        in: 1...39,
-                        step: 1
-                    ) {
+                LabeledContent("Critical below") {
+                    HStack(spacing: 8) {
                         Text("\(Int(viewModel.settings.lowSpaceCriticalPercent))% available")
+                            .foregroundStyle(.secondary)
                             .monospacedDigit()
+
+                        Stepper(
+                            "",
+                            value: criticalPercentBinding,
+                            in: 1...39,
+                            step: 1
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Critical space warning percentage")
                     }
                 }
 
@@ -133,19 +184,32 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                 }
             }
+        }
+        .formStyle(.grouped)
+    }
 
-            Section("Muted Apps & Processes") {
-                HStack {
-                    TextField("Process name (e.g. Xcode, Docker)", text: $newMutedProcess)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Add") {
-                        let trimmed = newMutedProcess.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        if !viewModel.settings.mutedProcessNames.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-                            viewModel.settings.mutedProcessNames.append(trimmed)
-                        }
-                        newMutedProcess = ""
+    // MARK: - Exclusions Tab
+
+    private var exclusionsTab: some View {
+        Form {
+            Section {
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: $newMutedProcess,
+                        prompt: Text("Process name (e.g. Xcode, Docker)")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        addMutedProcess()
                     }
+                    .accessibilityLabel("Process name to mute")
+
+                    Button("Add") {
+                        addMutedProcess()
+                    }
+                    .disabled(newMutedProcess.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 if viewModel.settings.mutedProcessNames.isEmpty {
@@ -164,33 +228,51 @@ struct SettingsView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove muted process \(name)")
                         }
                     }
                 }
+            } header: {
+                Text("Muted Apps & Processes")
+            } footer: {
+                Text("Alerts from muted processes are suppressed while still updating free space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Section("Ignored Destination Folders") {
-                HStack {
-                    TextField("Path prefix (e.g. ~/Library/Developer/Xcode/DerivedData)", text: $newIgnoredFolder)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Add") {
-                        let trimmed = newIgnoredFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        let expanded = (trimmed as NSString).expandingTildeInPath
-                        guard !LiveDestinationResolver.isTooBroadDirectory(expanded) else {
-                            newIgnoredFolder = ""
-                            return
-                        }
-                        let normalizedNew = ByteFormatting.normalizeDataVolumePath(expanded).lowercased()
-                        let exists = viewModel.settings.ignoredPathPrefixes.contains { existing in
-                            let ex = (existing.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-                            return ByteFormatting.normalizeDataVolumePath(ex).lowercased() == normalizedNew
-                        }
-                        if !exists {
-                            viewModel.settings.ignoredPathPrefixes.append(ByteFormatting.abbreviateHomePath(expanded))
-                        }
-                        newIgnoredFolder = ""
+            Section {
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: $newIgnoredFolder,
+                        prompt: Text("~/Library/Developer/Xcode/DerivedData")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        addIgnoredFolder()
                     }
+                    .onChange(of: newIgnoredFolder) { _, _ in
+                        if folderError != nil {
+                            folderError = nil
+                        }
+                    }
+                    .accessibilityLabel("Folder path prefix to ignore")
+
+                    Button("Browse…") {
+                        browseForIgnoredFolder()
+                    }
+
+                    Button("Add") {
+                        addIgnoredFolder()
+                    }
+                    .disabled(newIgnoredFolder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let folderError {
+                    Label(folderError, systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
 
                 if viewModel.settings.ignoredPathPrefixes.isEmpty {
@@ -212,18 +294,62 @@ struct SettingsView: View {
                                     .font(.caption)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove ignored folder \(folder)")
                         }
                     }
                 }
+            } header: {
+                Text("Ignored Destination Folders")
+            } footer: {
+                Text("Writes and deletions inside these folders will not trigger alerts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 560)
-        .onAppear {
-            refreshExternalStates()
+    }
+
+    // MARK: - Actions & Bindings
+
+    private func addMutedProcess() {
+        let trimmed = newMutedProcess.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !viewModel.settings.mutedProcessNames.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            viewModel.settings.mutedProcessNames.append(trimmed)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshExternalStates()
+        newMutedProcess = ""
+    }
+
+    private func addIgnoredFolder() {
+        let trimmed = newIgnoredFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard !LiveDestinationResolver.isTooBroadDirectory(expanded) else {
+            folderError = "Choose a specific subfolder—broad roots like / or ~ cannot be ignored."
+            return
+        }
+        folderError = nil
+        let normalizedNew = ByteFormatting.normalizeDataVolumePath(expanded).lowercased()
+        let exists = viewModel.settings.ignoredPathPrefixes.contains { existing in
+            let ex = (existing.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            return ByteFormatting.normalizeDataVolumePath(ex).lowercased() == normalizedNew
+        }
+        if !exists {
+            viewModel.settings.ignoredPathPrefixes.append(ByteFormatting.abbreviateHomePath(expanded))
+        }
+        newIgnoredFolder = ""
+    }
+
+    private func browseForIgnoredFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Ignore Folder"
+        panel.message = "Choose a subfolder whose disk activity Mizanu should ignore."
+        if panel.runModal() == .OK, let url = panel.url {
+            newIgnoredFolder = ByteFormatting.abbreviateHomePath(url.path)
+            addIgnoredFolder()
         }
     }
 

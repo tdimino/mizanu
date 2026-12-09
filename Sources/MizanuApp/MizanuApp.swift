@@ -263,7 +263,10 @@ final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
         let controller = NSHostingController(rootView: SettingsView(viewModel: viewModel))
         let window = NSWindow(contentViewController: controller)
         window.title = "Mizanu Settings"
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.toolbarStyle = .preference
+        window.minSize = NSSize(width: 500, height: 460)
+        window.setContentSize(NSSize(width: 520, height: 500))
         window.center()
         window.isReleasedWhenClosed = false
         self.settingsWindow = window

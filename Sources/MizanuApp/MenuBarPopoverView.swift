@@ -69,6 +69,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.borderless)
             .help("Settings")
+            .accessibilityLabel("Open Mizanu Settings")
 
             Button {
                 onQuit()
@@ -78,6 +79,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.borderless)
             .help("Quit Mizanu")
+            .accessibilityLabel("Quit Mizanu")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
