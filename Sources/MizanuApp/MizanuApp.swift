@@ -18,10 +18,41 @@ final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private let viewModel = MizanuViewModel()
 
     static func main() {
+        let cliArgs = Array(CommandLine.arguments.dropFirst())
+        if ActivityLogCLI.shouldHandle(arguments: cliArgs) {
+            Darwin.signal(SIGPIPE, SIG_IGN)
+            let result = ActivityLogCLI.run(arguments: cliArgs)
+            if !result.stdout.isEmpty {
+                _ = writePOSIX(fd: STDOUT_FILENO, string: result.stdout)
+            }
+            if !result.stderr.isEmpty {
+                _ = writePOSIX(fd: STDERR_FILENO, string: result.stderr)
+            }
+            Darwin.exit(result.exitCode)
+        }
+
         let app = NSApplication.shared
         app.delegate = sharedDelegate
         app.setActivationPolicy(.accessory)
         app.run()
+    }
+
+    private static func writePOSIX(fd: Int32, string: String) -> Bool {
+        let data = Data(string.utf8)
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -265,8 +296,8 @@ final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
         window.title = "Mizanu Settings"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.toolbarStyle = .preference
-        window.minSize = NSSize(width: 500, height: 470)
-        window.setContentSize(NSSize(width: 520, height: 515))
+        window.minSize = NSSize(width: 500, height: 560)
+        window.setContentSize(NSSize(width: 520, height: 620))
         window.setFrameAutosaveName("MizanuSettingsWindow")
         window.center()
         window.isReleasedWhenClosed = false

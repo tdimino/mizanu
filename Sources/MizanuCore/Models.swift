@@ -191,6 +191,7 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
     /// Net disk space reclaimed (populated for `.deletion` and space-reclaiming compactions).
     public var bytesFreed: UInt64
     public var bytesPerSecond: Double
+    public var peakBytesPerSecond: Double
     public let startedAt: Date
     public var lastUpdatedAt: Date
     public var state: State
@@ -204,6 +205,7 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
         bytesWritten: UInt64,
         bytesFreed: UInt64 = 0,
         bytesPerSecond: Double,
+        peakBytesPerSecond: Double? = nil,
         startedAt: Date,
         lastUpdatedAt: Date,
         state: State
@@ -216,6 +218,7 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
         self.bytesWritten = bytesWritten
         self.bytesFreed = bytesFreed
         self.bytesPerSecond = bytesPerSecond
+        self.peakBytesPerSecond = peakBytesPerSecond ?? bytesPerSecond
         self.startedAt = startedAt
         self.lastUpdatedAt = lastUpdatedAt
         self.state = state
@@ -244,10 +247,16 @@ public enum PopupPresentationMode: String, CaseIterable, Sendable, Codable, Iden
 }
 
 public struct MizanuSettings: Sendable, Equatable, Codable {
-    /// Default 100 MB (SI decimal, matching macOS Finder).
+    /// Default 100 MB (SI decimal, matching macOS Finder) for live popups.
     public static let defaultThresholdBytes: UInt64 = 100_000_000
+    /// Default 10 MB quiet logging floor for daily JSONL audit logs.
+    public static let defaultLogThresholdBytes: UInt64 = 10_000_000
+    /// Default number of daily JSONL log files retained on disk.
+    public static let defaultLogRetentionDays: Int = 30
 
     public var thresholdBytes: UInt64
+    public var logThresholdBytes: UInt64
+    public var logRetentionDays: Int
     public var lowSpaceWarningPercent: Double
     public var lowSpaceCriticalPercent: Double
     public var menuBarStyle: MenuBarDisplayStyle
@@ -256,9 +265,13 @@ public struct MizanuSettings: Sendable, Equatable, Codable {
     public var mutedProcessNames: [String]
     public var ignoredPathPrefixes: [String]
     public var monitoringEnabled: Bool
+    /// Timestamp when the user cleared the popover history list (daily JSONL logs remain intact).
+    public var historyClearedAt: Date?
 
     public init(
         thresholdBytes: UInt64 = MizanuSettings.defaultThresholdBytes,
+        logThresholdBytes: UInt64 = MizanuSettings.defaultLogThresholdBytes,
+        logRetentionDays: Int = MizanuSettings.defaultLogRetentionDays,
         lowSpaceWarningPercent: Double = 15.0,
         lowSpaceCriticalPercent: Double = 10.0,
         menuBarStyle: MenuBarDisplayStyle = .iconAndSpace,
@@ -266,9 +279,12 @@ public struct MizanuSettings: Sendable, Equatable, Codable {
         autoDismissSeconds: Double = 12.0,
         mutedProcessNames: [String] = [],
         ignoredPathPrefixes: [String] = [],
-        monitoringEnabled: Bool = true
+        monitoringEnabled: Bool = true,
+        historyClearedAt: Date? = nil
     ) {
         self.thresholdBytes = thresholdBytes
+        self.logThresholdBytes = logThresholdBytes
+        self.logRetentionDays = max(1, logRetentionDays)
         self.lowSpaceWarningPercent = lowSpaceWarningPercent
         self.lowSpaceCriticalPercent = lowSpaceCriticalPercent
         self.menuBarStyle = menuBarStyle
@@ -277,6 +293,23 @@ public struct MizanuSettings: Sendable, Equatable, Codable {
         self.mutedProcessNames = mutedProcessNames
         self.ignoredPathPrefixes = ignoredPathPrefixes
         self.monitoringEnabled = monitoringEnabled
+        self.historyClearedAt = historyClearedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        thresholdBytes = (try? c.decodeIfPresent(UInt64.self, forKey: .thresholdBytes)) ?? Self.defaultThresholdBytes
+        logThresholdBytes = (try? c.decodeIfPresent(UInt64.self, forKey: .logThresholdBytes)) ?? Self.defaultLogThresholdBytes
+        logRetentionDays = max(1, (try? c.decodeIfPresent(Int.self, forKey: .logRetentionDays)) ?? Self.defaultLogRetentionDays)
+        lowSpaceWarningPercent = (try? c.decodeIfPresent(Double.self, forKey: .lowSpaceWarningPercent)) ?? 15.0
+        lowSpaceCriticalPercent = (try? c.decodeIfPresent(Double.self, forKey: .lowSpaceCriticalPercent)) ?? 10.0
+        menuBarStyle = (try? c.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle)) ?? .iconAndSpace
+        popupMode = (try? c.decodeIfPresent(PopupPresentationMode.self, forKey: .popupMode)) ?? .floatingHUD
+        autoDismissSeconds = (try? c.decodeIfPresent(Double.self, forKey: .autoDismissSeconds)) ?? 12.0
+        mutedProcessNames = (try? c.decodeIfPresent([String].self, forKey: .mutedProcessNames)) ?? []
+        ignoredPathPrefixes = (try? c.decodeIfPresent([String].self, forKey: .ignoredPathPrefixes)) ?? []
+        monitoringEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .monitoringEnabled)) ?? true
+        historyClearedAt = try? c.decodeIfPresent(Date.self, forKey: .historyClearedAt)
     }
 
     public func isMuted(processName: String, executablePath: String) -> Bool {

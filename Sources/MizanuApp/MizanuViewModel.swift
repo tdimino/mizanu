@@ -11,6 +11,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     private let volumeMonitor: VolumeSpaceMonitor
     private let fsEventsTracker: FSEventsTracker
     private let tracker: WriteSessionTracker
+    private let logStore: ActivityLogStore
 
     private var timer: DispatchSourceTimer?
     private var volumeTimer: DispatchSourceTimer?
@@ -25,10 +26,12 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     init(
         initialSettings: MizanuSettings,
         inspector: LibProcInspector,
-        volumeMonitor: VolumeSpaceMonitor
+        volumeMonitor: VolumeSpaceMonitor,
+        logStore: ActivityLogStore
     ) {
         self.inspector = inspector
         self.volumeMonitor = volumeMonitor
+        self.logStore = logStore
         self.fsEventsTracker = FSEventsTracker()
         let resolver = LiveDestinationResolver(
             inspector: inspector,
@@ -45,11 +48,21 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     }
 
     func start(
+        historyClearedAt: Date?,
+        onHydratedHistory: @escaping @Sendable ([WriteAlert]) -> Void,
         onTick: @escaping @Sendable (TickOutput) -> Void,
         onVolumes: @escaping @Sendable ([VolumeInfo]) -> Void
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            // Prune expired logs and hydrate recent history off @MainActor on startup.
+            self.logStore.pruneOldLogs()
+            let hydrated = self.logStore.recentAlertedHistory(limit: 30, since: historyClearedAt)
+            if !hydrated.isEmpty {
+                self.tracker.hydrateHistory(hydrated)
+                onHydratedHistory(self.tracker.recentHistory)
+            }
+
             if self.tracker.settings.monitoringEnabled {
                 self.fsEventsTracker.start()
             }
@@ -93,6 +106,8 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
             volumeTimer?.cancel()
             volumeTimer = nil
             fsEventsTracker.stop()
+            let flushed = tracker.flushAllSessionsForShutdown(at: Date())
+            persistLoggedEvents(flushed)
             for key in pausedKeys {
                 _ = inspector.resumeProcess(key: key)
             }
@@ -103,6 +118,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     func updateSettings(_ newSettings: MizanuSettings, completion: @escaping @Sendable (TickOutput) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.logStore.updateRetentionDays(newSettings.logRetentionDays)
             if newSettings.monitoringEnabled {
                 self.fsEventsTracker.start()
             } else {
@@ -110,7 +126,8 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
             }
 
             let prevPaused = Set(self.tracker.pausedKeys)
-            let events = self.tracker.updateSettings(newSettings)
+            let events = self.tracker.updateSettings(newSettings, at: Date())
+            self.persistLoggedEvents(events)
             let remainingPaused = Set(self.tracker.pausedKeys)
 
             // Resume any paused process whose session was dropped by mute/ignore/disable rules.
@@ -170,7 +187,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     func dismissAlert(id: UUID, completion: @escaping @Sendable (TickOutput) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            if let pausedKey = self.tracker.dismissActiveAlert(id: id) {
+            if let pausedKey = self.tracker.dismissActiveAlert(id: id, at: Date()) {
                 _ = self.inspector.resumeProcess(key: pausedKey)
                 self.pausedKeys.remove(pausedKey)
             }
@@ -186,6 +203,19 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
         queue.async { [weak self] in
             self?.tracker.clearHistory()
             completion()
+        }
+    }
+
+    private func persistLoggedEvents(_ events: [WriteAlertEvent]) {
+        for event in events {
+            switch event {
+            case .completed(let alert):
+                logStore.append(ActivityLogEntry(from: alert, alerted: true))
+            case .logged(let alert, let alerted):
+                logStore.append(ActivityLogEntry(from: alert, alerted: alerted))
+            case .started, .updated, .dismissed:
+                break
+            }
         }
     }
 
@@ -208,7 +238,18 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
         let ingestEvents = tracker.ingest(samples: samples, volumeFreeBytes: freeByMount, at: now)
         let allEvents = reconciledEvents + ingestEvents
 
-        if !allEvents.isEmpty {
+        persistLoggedEvents(allEvents)
+
+        let hasUIRelevantEvent = allEvents.contains { event in
+            switch event {
+            case .logged(_, let alerted):
+                return alerted
+            case .started, .updated, .completed, .dismissed:
+                return true
+            }
+        }
+
+        if hasUIRelevantEvent {
             onTick(TickOutput(
                 events: allEvents,
                 activeAlerts: tracker.activeAlerts,
@@ -247,6 +288,7 @@ final class MizanuViewModel: NSObject {
     @ObservationIgnored private let preferencesStore = PreferencesStore()
     @ObservationIgnored private let volumeMonitor = VolumeSpaceMonitor()
     @ObservationIgnored private let inspector = LibProcInspector()
+    @ObservationIgnored private let logStore: ActivityLogStore
     @ObservationIgnored private let engine: BackgroundWriteEngine
 
     @ObservationIgnored private var dismissTasks: [UUID: Task<Void, Never>] = [:]
@@ -263,13 +305,25 @@ final class MizanuViewModel: NSObject {
 
     override init() {
         let loaded = preferencesStore.load()
+        let store = ActivityLogStore(retentionDays: loaded.logRetentionDays)
         self.settings = loaded
+        self.logStore = store
         self.engine = BackgroundWriteEngine(
             initialSettings: loaded,
             inspector: inspector,
-            volumeMonitor: volumeMonitor
+            volumeMonitor: volumeMonitor,
+            logStore: store
         )
         super.init()
+    }
+
+    var logDirectoryDisplayPath: String {
+        ByteFormatting.abbreviateHomePath(logStore.directoryURL.path)
+    }
+
+    func openLogsFolder() {
+        try? FileManager.default.createDirectory(at: logStore.directoryURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(logStore.directoryURL)
     }
 
     var primaryVolume: VolumeInfo? {
@@ -315,7 +369,19 @@ final class MizanuViewModel: NSObject {
             refreshNotificationAuthorizationStatus()
         }
 
+        let clearedAt = settings.historyClearedAt
         engine.start(
+            historyClearedAt: clearedAt,
+            onHydratedHistory: { [weak self] hydrated in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let cutoff = self.settings.historyClearedAt
+                    self.recentHistory = hydrated.filter { alert in
+                        guard let cutoff else { return true }
+                        return alert.lastUpdatedAt > cutoff
+                    }
+                }
+            },
             onTick: { [weak self] output in
                 Task { @MainActor [weak self] in
                     self?.applyEngineOutput(output)
@@ -498,7 +564,11 @@ final class MizanuViewModel: NSObject {
                 guard let self else { return }
                 self.lastEngineActiveAlerts = output.activeAlerts
                 self.activeAlerts = output.activeAlerts + self.simulatedActiveAlerts
-                self.recentHistory = output.recentHistory
+                if let clearedAt = self.settings.historyClearedAt {
+                    self.recentHistory = output.recentHistory.filter { $0.lastUpdatedAt > clearedAt }
+                } else {
+                    self.recentHistory = output.recentHistory
+                }
                 if self.visibleHUDAlerts.contains(where: { $0.id == id }) {
                     self.removeHUDAlert(id: id)
                     self.onHUDAlertsChanged?(self.visibleHUDAlerts)
@@ -521,6 +591,8 @@ final class MizanuViewModel: NSObject {
     }
 
     func clearHistory() {
+        recentHistory = []
+        settings.historyClearedAt = Date()
         engine.clearHistory { [weak self] in
             Task { @MainActor [weak self] in
                 self?.recentHistory = []
@@ -702,6 +774,7 @@ final class MizanuViewModel: NSObject {
             resolved = NSWorkspace.shared.icon(forFile: bundlePath)
         } else if origin.key.pid > 0,
                   let running = NSRunningApplication(processIdentifier: origin.key.pid),
+                  origin.executablePath.isEmpty || running.executableURL?.path == origin.executablePath,
                   let icon = running.icon
         {
             resolved = icon
@@ -784,6 +857,11 @@ final class MizanuViewModel: NSObject {
                 }
                 alertActionErrors.removeValue(forKey: alert.id)
                 shouldRefreshVolumes = true
+            case .logged(let alert, let alerted):
+                dismissedAlertIDs.remove(alert.id)
+                if alerted {
+                    shouldRefreshVolumes = true
+                }
             case .dismissed(let id):
                 dismissedAlertIDs.remove(id)
                 if visibleHUDAlerts.contains(where: { $0.id == id }) {
@@ -796,7 +874,11 @@ final class MizanuViewModel: NSObject {
 
         lastEngineActiveAlerts = output.activeAlerts
         activeAlerts = output.activeAlerts + simulatedActiveAlerts
-        recentHistory = output.recentHistory
+        if let clearedAt = settings.historyClearedAt {
+            recentHistory = output.recentHistory.filter { $0.lastUpdatedAt > clearedAt }
+        } else {
+            recentHistory = output.recentHistory
+        }
 
         if hudChanged {
             onHUDAlertsChanged?(visibleHUDAlerts)

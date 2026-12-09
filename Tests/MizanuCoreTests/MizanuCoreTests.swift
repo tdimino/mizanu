@@ -349,7 +349,7 @@ struct MizanuCoreTests {
         // Only the earlier cp (4242) completing should appear; Docker (5151) must produce zero started/updated events.
         let dockerEvents = evOld.filter { event in
             switch event {
-            case .started(let a), .updated(let a), .completed(let a): return a.sessionKey == oldKey
+            case .started(let a), .updated(let a), .completed(let a), .logged(let a, _): return a.sessionKey == oldKey
             case .dismissed: return false
             }
         }
@@ -868,5 +868,544 @@ struct MizanuCoreTests {
         #expect(VolumeSpaceMonitor.apfsContainerPrefix(fromDevice: "devfs") == nil)
 
         #expect(LibProcInspector().isProtectedProcess(name: "Mizanu", executablePath: "/Applications/Mizanu.app/Contents/MacOS/Mizanu"))
+    }
+
+    @Test("ActivityLogStore persists daily JSONL, aggregates top/summary/search, hydrates history, and prunes old days")
+    func activityLogStoreRoundTripQueryAndPrune() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mizanu-log-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ActivityLogStore(directoryURL: dir, retentionDays: 7)
+        let now = Date(timeIntervalSince1970: 1_765_300_000)
+        let today = ActivityLogStore.localDateString(for: now)
+
+        let writeBig = ActivityLogEntry(
+            id: UUID(),
+            timestamp: now.addingTimeInterval(-300),
+            localDate: today,
+            kind: .write,
+            alerted: true,
+            bytesWritten: 650_000_000,
+            bytesFreed: 0,
+            peakBytesPerSecond: 95_000_000,
+            durationSeconds: 7.4,
+            processName: "curl",
+            pid: 4201,
+            executablePath: "/usr/bin/curl",
+            parentChain: ["codex", "bash"],
+            sourceURL: "https://huggingface.co/models/weights.gguf",
+            destinationPath: "/Users/tom/Downloads/weights.gguf",
+            destinationDirectory: "/Users/tom/Downloads",
+            displayPath: "~/Downloads/weights.gguf",
+            volumeName: "Macintosh HD",
+            fileCount: 1
+        )
+        let writeQuiet = ActivityLogEntry(
+            id: UUID(),
+            timestamp: now.addingTimeInterval(-120),
+            localDate: today,
+            kind: .write,
+            alerted: false,
+            bytesWritten: 35_000_000,
+            bytesFreed: 0,
+            peakBytesPerSecond: 18_000_000,
+            durationSeconds: 2.0,
+            processName: "swift-frontend",
+            pid: 4202,
+            executablePath: "/usr/bin/swift-frontend",
+            destinationPath: "/Users/tom/Downloads/build.o",
+            destinationDirectory: "/Users/tom/Downloads",
+            displayPath: "~/Downloads/build.o",
+            volumeName: "Macintosh HD",
+            fileCount: 1
+        )
+        let deletionBig = ActivityLogEntry(
+            id: UUID(),
+            timestamp: now.addingTimeInterval(-60),
+            localDate: today,
+            kind: .deletion,
+            alerted: true,
+            bytesWritten: 0,
+            bytesFreed: 1_200_000_000,
+            peakBytesPerSecond: 400_000_000,
+            durationSeconds: 3.0,
+            processName: "Finder / Trash",
+            pid: -1,
+            executablePath: "",
+            destinationPath: "/Users/tom/.Trash",
+            destinationDirectory: "/Users/tom/.Trash",
+            displayPath: "~/.Trash/old-logs (12 items)",
+            volumeName: "Macintosh HD",
+            fileCount: 12
+        )
+
+        store.append(writeBig)
+        store.append(writeQuiet)
+        store.append(deletionBig)
+
+        let loaded = store.loadEntries(forLocalDate: today)
+        #expect(loaded.count == 3)
+        #expect(loaded[0].id == writeBig.id)
+
+        // Top writes only
+        let topWrites = store.topEntries(localDate: today, kind: .write, limit: 10, referenceDate: now)
+        #expect(topWrites.count == 2)
+        #expect(topWrites[0].id == writeBig.id)
+        #expect(topWrites[1].id == writeQuiet.id)
+
+        // Alerts-only filter excludes quiet 35 MB write
+        let alertedTop = store.topEntries(localDate: today, alertsOnly: true, limit: 10, referenceDate: now)
+        #expect(alertedTop.count == 2)
+        #expect(alertedTop.allSatisfy { $0.alerted })
+
+        // Summary grouped by folder merges the two ~/Downloads writes
+        let byFolder = store.summarize(localDate: today, groupBy: .folder, referenceDate: now)
+        #expect(byFolder.eventCount == 3)
+        #expect(byFolder.writeCount == 2)
+        #expect(byFolder.deletionCount == 1)
+        #expect(byFolder.totalBytesWritten == 685_000_000)
+        #expect(byFolder.totalBytesFreed == 1_200_000_000)
+        #expect(byFolder.netBytesDelta == -515_000_000)
+        #expect(byFolder.groups.count == 2)
+        #expect(byFolder.groups.first(where: { $0.key.hasSuffix("/Downloads") })?.totalBytesWritten == 685_000_000)
+
+        // Search matches lineage ("codex") and URL ("huggingface")
+        let codexHits = store.search(query: "codex", localDate: today, referenceDate: now)
+        #expect(codexHits.count == 1)
+        #expect(codexHits[0].id == writeBig.id)
+
+        // Hydrate popover history (alerted entries only, newest first)
+        let hydrated = store.recentAlertedHistory(limit: 10, days: 2, referenceDate: now)
+        #expect(hydrated.count == 2)
+        #expect(hydrated[0].id == deletionBig.id)
+        #expect(hydrated[1].id == writeBig.id)
+
+        // Retention pruning deletes old .jsonl file beyond 7 days while preserving today
+        let staleURL = dir.appendingPathComponent("2020-01-01.jsonl")
+        try Data("{\"stale\":true}\n".utf8).write(to: staleURL)
+        store.pruneOldLogs(referenceDate: now)
+        #expect(!FileManager.default.fileExists(atPath: staleURL.path))
+        #expect(FileManager.default.fileExists(atPath: store.fileURL(forLocalDate: today).path))
+    }
+
+    @Test("WriteSessionTracker emits quiet .logged for 25MB writes and logs dismissed triggered sessions on finish")
+    func quietLoggedEventsAndDismissedCompletionLogging() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let resolver = MockResolver(
+            originFactory: { ProcessOrigin(key: $0.key, name: $0.name, executablePath: $0.executablePath) },
+            destinationFactory: { _ in
+                WriteDestination(
+                    primaryPath: "/Users/tom/Projects/app/cache.db",
+                    directoryPath: "/Users/tom/Projects/app",
+                    displayPath: "~/Projects/app/cache.db",
+                    volumeName: "Macintosh HD"
+                )
+            }
+        )
+        let settings = MizanuSettings(thresholdBytes: 100_000_000, logThresholdBytes: 10_000_000)
+        let tracker = WriteSessionTracker(
+            settings: settings,
+            resolver: resolver,
+            idleTimeoutSeconds: 4.0,
+            trackerStartDate: start
+        )
+
+        let quietKey = ProcessKey(pid: 5101, startTimeSec: 1_699_999_000, startAbsTime: 5101)
+        let bigKey = ProcessKey(pid: 5102, startTimeSec: 1_699_999_000, startAbsTime: 5102)
+        let baseQuiet = ProcessWriteSample(key: quietKey, logicalWrites: 0, physicalWrites: 0, name: "node", executablePath: "/usr/local/bin/node", parentPid: 1)
+        let baseBig = ProcessWriteSample(key: bigKey, logicalWrites: 0, physicalWrites: 0, name: "curl", executablePath: "/usr/bin/curl", parentPid: 1)
+
+        #expect(tracker.ingest(samples: [baseQuiet, baseBig], at: start).isEmpty)
+
+        // Quiet process writes 25 MB (above 10 MB log floor, below 100 MB alert threshold);
+        // Big process writes 120 MB (triggers live alert).
+        let t1 = start.addingTimeInterval(1)
+        let quietSample = ProcessWriteSample(key: quietKey, logicalWrites: 25_000_000, physicalWrites: 25_000_000, name: "node", executablePath: "/usr/local/bin/node", parentPid: 1)
+        let bigSample1 = ProcessWriteSample(key: bigKey, logicalWrites: 120_000_000, physicalWrites: 120_000_000, name: "curl", executablePath: "/usr/bin/curl", parentPid: 1)
+        let e1 = tracker.ingest(samples: [quietSample, bigSample1], at: t1)
+        #expect(e1.count == 1)
+        guard case .started(let bigAlert) = e1[0] else {
+            Issue.record("Expected only bigAlert .started, got \(e1)")
+            return
+        }
+
+        // User dismisses the big alert HUD while curl continues writing up to 350 MB.
+        _ = tracker.dismissActiveAlert(id: bigAlert.id)
+        let t2 = start.addingTimeInterval(2)
+        let bigSample2 = ProcessWriteSample(key: bigKey, logicalWrites: 350_000_000, physicalWrites: 350_000_000, name: "curl", executablePath: "/usr/bin/curl", parentPid: 1)
+        #expect(tracker.ingest(samples: [quietSample, bigSample2], at: t2).isEmpty)
+
+        // Both processes exit on t3: quiet emits .logged(alerted: false) at 25 MB;
+        // dismissed big session emits .logged(alerted: true) at final 350 MB.
+        let t3 = start.addingTimeInterval(3)
+        let e3 = tracker.ingest(samples: [], at: t3)
+        #expect(e3.count == 2)
+
+        let loggedPairs: [(WriteAlert, Bool)] = e3.compactMap {
+            if case .logged(let a, let alerted) = $0 { return (a, alerted) }
+            return nil
+        }
+        #expect(loggedPairs.count == 2)
+
+        let quietLogged = loggedPairs.first(where: { $0.0.sessionKey == quietKey })
+        #expect(quietLogged?.0.bytesWritten == 25_000_000)
+        #expect(quietLogged?.1 == false)
+
+        let bigLogged = loggedPairs.first(where: { $0.0.sessionKey == bigKey })
+        #expect(bigLogged?.0.bytesWritten == 350_000_000)
+        #expect(bigLogged?.1 == true)
+        #expect(tracker.recentHistory.first(where: { $0.id == bigAlert.id })?.bytesWritten == 350_000_000)
+    }
+
+    @Test("ActivityLogCLI formats JSON and tables for top, summary, search, paths, and handles routing")
+    func activityLogCLICommands() throws {
+        #expect(ActivityLogCLI.shouldHandle(arguments: ["top", "--json"]))
+        #expect(ActivityLogCLI.shouldHandle(arguments: ["log", "summary"]))
+        #expect(!ActivityLogCLI.shouldHandle(arguments: ["--test-alert"]))
+        #expect(!ActivityLogCLI.shouldHandle(arguments: []))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mizanu-cli-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ActivityLogStore(directoryURL: dir)
+        let now = Date(timeIntervalSince1970: 1_765_300_000)
+        let today = ActivityLogStore.localDateString(for: now)
+
+        store.append(ActivityLogEntry(
+            id: UUID(),
+            timestamp: now,
+            localDate: today,
+            kind: .write,
+            alerted: true,
+            bytesWritten: 250_000_000,
+            bytesFreed: 0,
+            peakBytesPerSecond: 80_000_000,
+            durationSeconds: 3.1,
+            processName: "codex",
+            pid: 777,
+            executablePath: "/usr/local/bin/codex",
+            destinationPath: "/Users/tom/.codex/sessions/log.jsonl",
+            destinationDirectory: "/Users/tom/.codex/sessions",
+            displayPath: "~/.codex/sessions/log.jsonl",
+            volumeName: "Macintosh HD"
+        ))
+
+        let topRes = ActivityLogCLI.run(arguments: ["top", "--day", today, "--json"], store: store, referenceDate: now)
+        #expect(topRes.exitCode == 0)
+        #expect(topRes.stdout.contains("\"processName\" : \"codex\""))
+        #expect(topRes.stdout.contains("\"bytesWritten\" : 250000000"))
+
+        let summaryRes = ActivityLogCLI.run(arguments: ["log", "summary", "--day", today, "--group-by", "folder", "--json"], store: store, referenceDate: now)
+        #expect(summaryRes.exitCode == 0)
+        #expect(summaryRes.stdout.contains("\"groupBy\" : \"folder\""))
+        #expect(summaryRes.stdout.contains("\"netBytesDelta\" : 250000000"))
+
+        let searchRes = ActivityLogCLI.run(arguments: ["search", "codex", "--day", today], store: store, referenceDate: now)
+        #expect(searchRes.exitCode == 0)
+        #expect(searchRes.stdout.contains("~/.codex/sessions/log.jsonl"))
+
+        let pathsRes = ActivityLogCLI.run(arguments: ["paths", "--json"], store: store, referenceDate: now)
+        #expect(pathsRes.exitCode == 0)
+        #expect(pathsRes.stdout.contains("\(today).jsonl"))
+
+        let badRes = ActivityLogCLI.run(arguments: ["top", "--day", "not-a-date"], store: store, referenceDate: now)
+        #expect(badRes.exitCode == 2)
+        #expect(badRes.stderr.contains("YYYY-MM-DD"))
+    }
+
+    @Test("Mid-session mute/ignore suppresses quiet .logged events and paused-alert dismiss refreshes idle clock")
+    func midSessionMuteAndPausedDismissRegression() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let resolver = MockResolver(
+            originFactory: { ProcessOrigin(key: $0.key, name: $0.name, executablePath: $0.executablePath) },
+            destinationFactory: { _ in
+                WriteDestination(
+                    primaryPath: "/Users/tom/Downloads/temp.bin",
+                    directoryPath: "/Users/tom/Downloads",
+                    displayPath: "~/Downloads/temp.bin",
+                    volumeName: "Macintosh HD"
+                )
+            }
+        )
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000, logThresholdBytes: 10_000_000),
+            resolver: resolver,
+            idleTimeoutSeconds: 4.0,
+            trackerStartDate: start
+        )
+
+        let quietKey = ProcessKey(pid: 6101, startTimeSec: 1_699_999_000, startAbsTime: 6101)
+        let pausedKey = ProcessKey(pid: 6102, startTimeSec: 1_699_999_000, startAbsTime: 6102)
+        #expect(tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: quietKey, logicalWrites: 0, physicalWrites: 0, name: "noisy", executablePath: "/usr/bin/noisy", parentPid: 1),
+                ProcessWriteSample(key: pausedKey, logicalWrites: 0, physicalWrites: 0, name: "cp", executablePath: "/bin/cp", parentPid: 1)
+            ],
+            at: start
+        ).isEmpty)
+
+        // noisy writes 25 MB (quiet); cp writes 120 MB (alerts).
+        let t1 = start.addingTimeInterval(1)
+        let e1 = tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: quietKey, logicalWrites: 25_000_000, physicalWrites: 25_000_000, name: "noisy", executablePath: "/usr/bin/noisy", parentPid: 1),
+                ProcessWriteSample(key: pausedKey, logicalWrites: 120_000_000, physicalWrites: 120_000_000, name: "cp", executablePath: "/bin/cp", parentPid: 1)
+            ],
+            at: t1
+        )
+        guard case .started(let cpAlert) = e1.first else {
+            Issue.record("Expected cp .started alert")
+            return
+        }
+
+        // Mute "noisy" mid-session -> quiet session must be pruned and never emit .logged on idle.
+        var mutedSettings = tracker.settings
+        mutedSettings.mutedProcessNames.append("noisy")
+        _ = tracker.updateSettings(mutedSettings, at: start.addingTimeInterval(2))
+
+        // Pause cp at t=2, then dismiss it at t=20 (> idleTimeoutSeconds).
+        _ = tracker.markProcessPaused(pausedKey, paused: true, at: start.addingTimeInterval(2))
+        let resumedKey = tracker.dismissActiveAlert(id: cpAlert.id, at: start.addingTimeInterval(20))
+        #expect(resumedKey == pausedKey)
+
+        // At t=21 (before cp flushes more bytes), cp must NOT expire immediately, and noisy must NOT log.
+        let e21 = tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: pausedKey, logicalWrites: 120_000_000, physicalWrites: 120_000_000, name: "cp", executablePath: "/bin/cp", parentPid: 1)
+            ],
+            at: start.addingTimeInterval(21)
+        )
+        #expect(e21.isEmpty)
+
+        // At t=22 cp writes +150 MB (270 MB total): must NOT fire a duplicate .started alert!
+        let e22 = tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: pausedKey, logicalWrites: 270_000_000, physicalWrites: 270_000_000, name: "cp", executablePath: "/bin/cp", parentPid: 1)
+            ],
+            at: start.addingTimeInterval(22)
+        )
+        #expect(e22.isEmpty)
+
+        // Flush for shutdown logs the single 270 MB alerted session once.
+        let flushed = tracker.flushAllSessionsForShutdown(at: start.addingTimeInterval(23))
+        #expect(flushed.count == 1)
+        guard case .logged(let finalCP, let alerted) = flushed[0] else {
+            Issue.record("Expected single .logged shutdown flush, got \(flushed)")
+            return
+        }
+        #expect(alerted)
+        #expect(finalCP.bytesWritten == 270_000_000)
+    }
+
+    @Test("Quiet deletions, dismissed unmount/oscillation deletions, and peakNetFreed preservation")
+    func deletionLoggingAndShutdownRegression() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let fsEvents = FSEventsTracker()
+        let resolver = LiveDestinationResolver(fsEvents: fsEvents)
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000, logThresholdBytes: 10_000_000),
+            resolver: resolver,
+            idleTimeoutSeconds: 4.0,
+            trackerStartDate: start
+        )
+
+        #expect(tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 100_000_000_000, "/Volumes/Data": 50_000_000_000],
+            at: start
+        ).isEmpty)
+
+        // Quiet 25 MB deletion on /Volumes/Data + triggered 500 MB deletion on /
+        let t1 = start.addingTimeInterval(1)
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Users/tom/Downloads/huge.iso", timestamp: t1))
+        let e1 = tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 100_500_000_000, "/Volumes/Data": 50_025_000_000],
+            at: t1
+        )
+        #expect(e1.count == 1)
+        guard case .started(let bigDel) = e1[0] else {
+            Issue.record("Expected triggered deletion alert")
+            return
+        }
+
+        // Dismiss the 500 MB deletion HUD, then free space drops back to baseline via reallocation AND /Volumes/Data unmounts.
+        _ = tracker.dismissActiveAlert(id: bigDel.id, at: start.addingTimeInterval(2))
+        let e2 = tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 100_000_000_000],
+            at: start.addingTimeInterval(3)
+        )
+        // Both the dismissed 500 MB deletion (peak preserved!) and the quiet 25 MB unmounted deletion must log!
+        let logged: [(WriteAlert, Bool)] = e2.compactMap {
+            if case .logged(let a, let alerted) = $0 { return (a, alerted) }
+            return nil
+        }
+        #expect(logged.count == 2)
+        let bigLogged = logged.first(where: { $0.1 == true })
+        let quietLogged = logged.first(where: { $0.1 == false })
+        #expect(bigLogged?.0.bytesFreed == 500_000_000)
+        #expect(quietLogged?.0.bytesFreed == 25_000_000)
+    }
+
+    @Test("ActivityLogStore enforces exact retention, 0600 mode, legacy JSON/ISO-8601 compatibility, and compaction sorting")
+    func activityLogStoreHardeningRegression() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mizanu-hardening-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ActivityLogStore(directoryURL: dir, retentionDays: 7)
+        let tz = TimeZone.current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let refDate = Date(timeIntervalSince1970: 1_765_300_000) // 2025-12-09
+        let today = ActivityLogStore.localDateString(for: refDate, timeZone: tz)
+        let day6Ago = ActivityLogStore.localDateString(for: cal.date(byAdding: .day, value: -6, to: refDate)!, timeZone: tz)
+        let day7Ago = ActivityLogStore.localDateString(for: cal.date(byAdding: .day, value: -7, to: refDate)!, timeZone: tz)
+
+        // Append compaction (500 MB written, 300 MB freed) and pure deletion (400 MB freed) + non-finite Double sanity
+        let compaction = ActivityLogEntry(
+            id: UUID(),
+            timestamp: refDate,
+            localDate: today,
+            kind: .deletion,
+            alerted: true,
+            bytesWritten: 500_000_000,
+            bytesFreed: 300_000_000,
+            peakBytesPerSecond: .infinity,
+            durationSeconds: .nan,
+            processName: "sqlite3",
+            pid: 9001,
+            executablePath: "/usr/bin/sqlite3",
+            destinationPath: "/Users/tom/db.sqlite",
+            destinationDirectory: "/Users/tom",
+            displayPath: "~/db.sqlite",
+            volumeName: "BackupSSD"
+        )
+        let pureDel = ActivityLogEntry(
+            id: UUID(),
+            timestamp: refDate.addingTimeInterval(0.25),
+            localDate: today,
+            kind: .deletion,
+            alerted: true,
+            bytesWritten: 0,
+            bytesFreed: 400_000_000,
+            peakBytesPerSecond: 200_000_000,
+            durationSeconds: 2.0,
+            processName: "Finder",
+            pid: -1,
+            executablePath: "",
+            destinationPath: "/Users/tom/.Trash",
+            destinationDirectory: "/Users/tom/.Trash",
+            displayPath: "~/.Trash/old",
+            volumeName: "Macintosh HD"
+        )
+        store.append(compaction)
+        store.append(pureDel)
+
+        // Verify 0600 permissions on created JSONL file
+        let attrs = try FileManager.default.attributesOfItem(atPath: store.fileURL(forLocalDate: today).path)
+        let posixPerms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((posixPerms & 0o777) == 0o600)
+
+        // Under kind: .deletion, 400 MB pure deletion MUST rank above 300 MB freed / 500 MB rewritten compaction
+        let delSummary = store.summarize(localDate: today, kind: .deletion, groupBy: .process, referenceDate: refDate)
+        #expect(delSummary.groups.first?.key == "Finder")
+
+        // Search finds by volumeName and exact PID
+        #expect(store.search(query: "BackupSSD", localDate: today, referenceDate: refDate).count == 1)
+        #expect(store.search(query: "9001", localDate: today, referenceDate: refDate).count == 1)
+
+        // Legacy whole-second ISO-8601 + minimal fields + corrupt line resilience
+        let legacyLine = "{\"id\":\"\(UUID().uuidString)\",\"timestamp\":\"2025-12-09T12:00:00Z\",\"bytesWritten\":12345678,\"processName\":\"legacy\"}\n"
+        let corruptLine = "{not valid json\n"
+        let day6URL = dir.appendingPathComponent("\(day6Ago).jsonl")
+        let day7URL = dir.appendingPathComponent("\(day7Ago).jsonl")
+        let nonDateURL = dir.appendingPathComponent("01-archive.jsonl")
+        try Data((legacyLine + corruptLine).utf8).write(to: day6URL)
+        try Data(legacyLine.utf8).write(to: day7URL)
+        try Data(legacyLine.utf8).write(to: nonDateURL)
+
+        store.pruneOldLogs(referenceDate: refDate)
+        #expect(FileManager.default.fileExists(atPath: day6URL.path))     // 7th kept day (today - 6)
+        #expect(!FileManager.default.fileExists(atPath: day7URL.path))    // 8th day pruned (today - 7)
+        #expect(FileManager.default.fileExists(atPath: nonDateURL.path))  // non-date 10-char file untouched
+
+        let legacyLoaded = store.loadEntries(forLocalDate: day6Ago)
+        #expect(legacyLoaded.count == 1)
+        #expect(legacyLoaded[0].processName == "legacy")
+        #expect(legacyLoaded[0].bytesWritten == 12_345_678)
+
+        // MizanuSettings backwards-compatible decoding with unknown enum raw values + retention clamp
+        let legacySettingsJSON = Data("""
+        {"thresholdBytes":200000000,"logRetentionDays":0,"menuBarStyle":"FutureStyle","popupMode":"Hologram"}
+        """.utf8)
+        let decodedSettings = try JSONDecoder().decode(MizanuSettings.self, from: legacySettingsJSON)
+        #expect(decodedSettings.thresholdBytes == 200_000_000)
+        #expect(decodedSettings.logThresholdBytes == MizanuSettings.defaultLogThresholdBytes)
+        #expect(decodedSettings.logRetentionDays == 1)
+        #expect(decodedSettings.menuBarStyle == .iconAndSpace)
+        #expect(decodedSettings.popupMode == .floatingHUD)
+    }
+
+    @Test("ActivityLogCLI rejects overflow/bad dates/bad flags, supports --flag=value, -- separator, and search filters")
+    func activityLogCLIHardeningRegression() {
+        // Routing: GUI flags pass to AppKit, unknown CLI flags/typos route to CLI (exit 2)
+        #expect(!ActivityLogCLI.shouldHandle(arguments: []))
+        #expect(!ActivityLogCLI.shouldHandle(arguments: ["--test-alert"]))
+        #expect(!ActivityLogCLI.shouldHandle(arguments: ["-psn_0_12345"]))
+        #expect(ActivityLogCLI.shouldHandle(arguments: ["--version"]))
+        #expect(ActivityLogCLI.shouldHandle(arguments: ["unknown-cmd"]))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mizanu-cli-hard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ActivityLogStore(directoryURL: dir)
+        let now = Date(timeIntervalSince1970: 1_765_300_000)
+        let today = ActivityLogStore.localDateString(for: now)
+
+        store.append(ActivityLogEntry(
+            id: UUID(), timestamp: now, localDate: today, kind: .write, alerted: true,
+            bytesWritten: 200_000_000, bytesFreed: 0, peakBytesPerSecond: 50_000_000, durationSeconds: 4,
+            processName: "codex", pid: 101, executablePath: "/usr/local/bin/codex",
+            destinationPath: "/Users/tom/-cache/out.bin", destinationDirectory: "/Users/tom/-cache",
+            displayPath: "~/-cache/out.bin", volumeName: "Macintosh HD"
+        ))
+        store.append(ActivityLogEntry(
+            id: UUID(), timestamp: now, localDate: today, kind: .deletion, alerted: false,
+            bytesWritten: 0, bytesFreed: 20_000_000, peakBytesPerSecond: 20_000_000, durationSeconds: 1,
+            processName: "codex", pid: 102, executablePath: "/usr/local/bin/codex",
+            destinationPath: "/Users/tom/-cache/old.bin", destinationDirectory: "/Users/tom/-cache",
+            displayPath: "~/-cache/old.bin", volumeName: "Macintosh HD"
+        ))
+
+        // No trap on --min-mb inf or 1e20, bounded --days
+        #expect(ActivityLogCLI.run(arguments: ["top", "--min-mb", "inf"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["top", "--min-mb=1e20"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["top", "--days=99999999"], store: store, referenceDate: now).exitCode == 2)
+
+        // Impossible calendar dates & sign-prefixed dates rejected
+        #expect(ActivityLogCLI.run(arguments: ["top", "--day=2026-02-31"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["top", "--day=+999-+1-+1"], store: store, referenceDate: now).exitCode == 2)
+
+        // Strict flag validation per subcommand
+        #expect(ActivityLogCLI.run(arguments: ["top", "--group-by", "folder"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["top", "--day", today, "--days", "7"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["top", "extra-arg"], store: store, referenceDate: now).exitCode == 2)
+        #expect(ActivityLogCLI.run(arguments: ["paths", "--bogus"], store: store, referenceDate: now).exitCode == 2)
+
+        // --version succeeds
+        let ver = ActivityLogCLI.run(arguments: ["--version"], store: store, referenceDate: now)
+        #expect(ver.exitCode == 0)
+        #expect(ver.stdout.contains("Mizanu"))
+
+        // search honors --kind=write, --alerts-only, --min-mb=100, and -- separator for hyphenated queries
+        let searchFiltered = ActivityLogCLI.run(
+            arguments: ["search", "--day=\(today)", "--kind=write", "--alerts-only", "--min-mb=100", "--json", "--", "-cache"],
+            store: store,
+            referenceDate: now
+        )
+        #expect(searchFiltered.exitCode == 0)
+        #expect(searchFiltered.stdout.contains("\"count\" : 1"))
+        #expect(searchFiltered.stdout.contains("\"totalMatched\" : 1"))
+        #expect(searchFiltered.stdout.contains("\"truncated\" : false"))
     }
 }

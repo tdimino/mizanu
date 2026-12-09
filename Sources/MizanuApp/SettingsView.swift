@@ -16,7 +16,29 @@ struct SettingsView: View {
     @State private var newIgnoredFolder: String = ""
     @State private var folderError: String?
 
-    private let thresholdPresetsMB: [UInt64] = [50, 100, 250, 500, 1000]
+    private let thresholdPresetsBytes: [UInt64] = [50_000_000, 100_000_000, 250_000_000, 500_000_000, 1_000_000_000]
+    private let logFloorPresetsBytes: [UInt64] = [0, 5_000_000, 10_000_000, 25_000_000, 50_000_000, 100_000_000]
+
+    private var thresholdOptions: [UInt64] {
+        var opts = thresholdPresetsBytes
+        let current = viewModel.settings.thresholdBytes
+        if !opts.contains(current) {
+            opts.append(current)
+            opts.sort()
+        }
+        return opts
+    }
+
+    private var logFloorOptions: [UInt64] {
+        let alertThreshold = viewModel.settings.thresholdBytes
+        var opts = logFloorPresetsBytes.filter { $0 == 0 || $0 < alertThreshold }
+        let current = viewModel.settings.logThresholdBytes
+        if (current == 0 || current < alertThreshold) && !opts.contains(current) {
+            opts.append(current)
+            opts.sort()
+        }
+        return opts
+    }
 
     private var exclusionCount: Int {
         viewModel.settings.mutedProcessNames.count + viewModel.settings.ignoredPathPrefixes.count
@@ -40,7 +62,7 @@ struct SettingsView: View {
                 .tag(SettingsTab.exclusions)
         }
         .padding(.top, 4)
-        .frame(minWidth: 500, idealWidth: 520, minHeight: 470, idealHeight: 515)
+        .frame(minWidth: 500, idealWidth: 520, minHeight: 560, idealHeight: 620)
         .onAppear {
             refreshExternalStates()
         }
@@ -54,9 +76,9 @@ struct SettingsView: View {
     private var generalTab: some View {
         Form {
             Section {
-                Picker("Alert threshold", selection: thresholdMBBinding) {
-                    ForEach(thresholdPresetsMB, id: \.self) { mb in
-                        Text(ByteFormatting.formatBytes(mb * 1_000_000)).tag(mb)
+                Picker("Alert threshold", selection: thresholdBytesBinding) {
+                    ForEach(thresholdOptions, id: \.self) { bytes in
+                        Text(ByteFormatting.formatBytes(bytes)).tag(bytes)
                     }
                 }
 
@@ -126,6 +148,39 @@ struct SettingsView: View {
                 Text("Activity Alerts")
             } footer: {
                 Text("Shows a popup whenever a process writes or frees at least the threshold amount.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Picker("Quiet log floor", selection: logFloorBytesBinding) {
+                    ForEach(logFloorOptions, id: \.self) { bytes in
+                        Text(bytes == 0 ? "Alerts Only" : ByteFormatting.formatBytes(bytes)).tag(bytes)
+                    }
+                }
+
+                LabeledContent("Daily JSONL logs") {
+                    HStack(spacing: 8) {
+                        Text(viewModel.logDirectoryDisplayPath)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(viewModel.logDirectoryDisplayPath)
+
+                        Button("Open Folder") {
+                            viewModel.openLogsFolder()
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("Open daily activity logs folder in Finder")
+                        .help("Reveal daily JSONL logs in Finder")
+                    }
+                }
+            } header: {
+                Text("Activity Log & CLI")
+            } footer: {
+                Text("Records daily bursts for \(viewModel.settings.logRetentionDays) days. Query from agents with `mizanu top` or `mizanu summary --json`.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -389,14 +444,28 @@ struct SettingsView: View {
         )
     }
 
-    private var thresholdMBBinding: Binding<UInt64> {
+    private var thresholdBytesBinding: Binding<UInt64> {
+        Binding(
+            get: { viewModel.settings.thresholdBytes },
+            set: { newBytes in
+                viewModel.settings.thresholdBytes = newBytes
+                // Keep quiet log floor strictly below alert threshold so quiet logging never becomes a silent no-op.
+                if viewModel.settings.logThresholdBytes >= newBytes {
+                    let fallback = logFloorPresetsBytes.last(where: { $0 > 0 && $0 < newBytes }) ?? 0
+                    viewModel.settings.logThresholdBytes = fallback
+                }
+            }
+        )
+    }
+
+    private var logFloorBytesBinding: Binding<UInt64> {
         Binding(
             get: {
-                let currentMB = viewModel.settings.thresholdBytes / 1_000_000
-                return thresholdPresetsMB.contains(currentMB) ? currentMB : 100
+                let current = viewModel.settings.logThresholdBytes
+                return current >= viewModel.settings.thresholdBytes ? 0 : current
             },
-            set: { newMB in
-                viewModel.settings.thresholdBytes = newMB * 1_000_000
+            set: { newBytes in
+                viewModel.settings.logThresholdBytes = newBytes
             }
         )
     }

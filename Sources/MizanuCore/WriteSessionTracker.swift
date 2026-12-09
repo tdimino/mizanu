@@ -4,6 +4,8 @@ public enum WriteAlertEvent: Sendable, Equatable {
     case started(WriteAlert)
     case updated(WriteAlert)
     case completed(WriteAlert)
+    /// Quietly logged completed write/deletion (≥ logThresholdBytes below popup threshold, or dismissed triggered session).
+    case logged(WriteAlert, alerted: Bool)
     case dismissed(UUID)
 }
 
@@ -26,6 +28,7 @@ public final class WriteSessionTracker {
         var cumulativeFreedBytes: UInt64
         var kind: DiskActivityKind
         var smoothedBytesPerSecond: Double
+        var peakBytesPerSecond: Double
         var observedWritePaths: Set<String>
         var observedFileSizes: [String: UInt64]
         var lastSample: ProcessWriteSample
@@ -45,7 +48,9 @@ public final class WriteSessionTracker {
         let baselineFreeBytes: UInt64
         var lastFreedAt: Date
         var netFreedBytes: UInt64
+        var peakNetFreedBytes: UInt64
         var smoothedBytesPerSecond: Double
+        var peakBytesPerSecond: Double
         var origin: ProcessOrigin?
         var destination: WriteDestination?
         var hasTriggeredAlert: Bool
@@ -74,6 +79,7 @@ public final class WriteSessionTracker {
         isProcessAlive: @escaping @Sendable (Int32) -> Bool = { _ in false },
         idleTimeoutSeconds: TimeInterval = 8.0,
         maxHistoryCount: Int = 30,
+        initialHistory: [WriteAlert] = [],
         trackerStartDate: Date = Date()
     ) {
         self.settings = settings
@@ -81,7 +87,24 @@ public final class WriteSessionTracker {
         self.isProcessAlive = isProcessAlive
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.maxHistoryCount = maxHistoryCount
+        var seen = Set<UUID>()
+        self.history = initialHistory
+            .filter { seen.insert($0.id).inserted }
+            .prefix(maxHistoryCount)
+            .map { $0 }
         self.trackerStartEpochSec = UInt64(max(0, trackerStartDate.timeIntervalSince1970))
+    }
+
+    /// Merges asynchronously hydrated history from disk behind any newer in-memory alerts without duplicating IDs.
+    public func hydrateHistory(_ hydrated: [WriteAlert]) {
+        var seen = Set(history.map(\.id))
+        for alert in hydrated {
+            guard seen.insert(alert.id).inserted else { continue }
+            history.append(alert)
+        }
+        if history.count > maxHistoryCount {
+            history.removeLast(history.count - maxHistoryCount)
+        }
     }
 
     public var activeAlerts: [WriteAlert] {
@@ -102,56 +125,60 @@ public final class WriteSessionTracker {
         history
     }
 
-    public func updateSettings(_ newSettings: MizanuSettings) -> [WriteAlertEvent] {
+    public func updateSettings(_ newSettings: MizanuSettings, at now: Date = Date()) -> [WriteAlertEvent] {
         let wasEnabled = self.settings.monitoringEnabled
         self.settings = newSettings
         var events: [WriteAlertEvent] = []
 
         if wasEnabled && !newSettings.monitoringEnabled {
-            for (key, session) in sessions {
+            for (key, var session) in sessions {
                 if session.hasTriggeredAlert && !session.isDismissed {
                     events.append(.dismissed(session.id))
                 }
+                finalizeWriteSessionForShutdown(&session, at: now, events: &events)
                 sessions.removeValue(forKey: key)
             }
-            for (mount, del) in deletionSessions {
+            for (mount, var del) in deletionSessions {
                 if del.hasTriggeredAlert && !del.isDismissed {
                     events.append(.dismissed(del.id))
                 }
+                finalizeDeletionSessionForShutdown(&del, at: now, events: &events)
                 deletionSessions.removeValue(forKey: mount)
             }
             return events
         }
 
-        for (key, session) in sessions where session.hasTriggeredAlert {
-            let destPath = session.destination?.primaryPath ?? ""
-            let destDir = session.destination?.directoryPath ?? ""
-            let originName = session.origin?.name ?? session.lastSample.name
-            if newSettings.isMuted(processName: originName, executablePath: session.lastSample.executablePath)
-                || newSettings.isMuted(processName: session.lastSample.name, executablePath: session.lastSample.executablePath)
-                || newSettings.isIgnored(path: destPath)
-                || newSettings.isIgnored(path: destDir)
-            {
-                if !session.isDismissed {
+        // Prune muted/ignored sessions regardless of hasTriggeredAlert so quiet sessions cannot leak into JSONL logs.
+        for (key, session) in sessions {
+            if isWriteSessionExcluded(session, under: newSettings) {
+                if session.hasTriggeredAlert && !session.isDismissed {
                     events.append(.dismissed(session.id))
                 }
                 sessions.removeValue(forKey: key)
             }
         }
 
-        for (mount, del) in deletionSessions where del.hasTriggeredAlert {
-            let destPath = del.destination?.primaryPath ?? ""
-            let destDir = del.destination?.directoryPath ?? ""
-            let originName = del.origin?.name ?? ""
-            if newSettings.isMuted(processName: originName, executablePath: del.origin?.executablePath ?? "")
-                || newSettings.isIgnored(path: destPath)
-                || newSettings.isIgnored(path: destDir)
-            {
-                if !del.isDismissed {
+        for (mount, del) in deletionSessions {
+            if isDeletionSessionExcluded(del, under: newSettings) {
+                if del.hasTriggeredAlert && !del.isDismissed {
                     events.append(.dismissed(del.id))
                 }
                 deletionSessions.removeValue(forKey: mount)
             }
+        }
+        return events
+    }
+
+    /// Flushes all active and dismissed sessions meeting alert or quiet log thresholds before app shutdown.
+    public func flushAllSessionsForShutdown(at now: Date = Date()) -> [WriteAlertEvent] {
+        var events: [WriteAlertEvent] = []
+        for (key, var session) in sessions {
+            finalizeWriteSessionForShutdown(&session, at: now, events: &events)
+            sessions.removeValue(forKey: key)
+        }
+        for (mount, var del) in deletionSessions {
+            finalizeDeletionSessionForShutdown(&del, at: now, events: &events)
+            deletionSessions.removeValue(forKey: mount)
         }
         return events
     }
@@ -171,11 +198,15 @@ public final class WriteSessionTracker {
 
     /// Marks an active alert as dismissed without deleting the session, so an ongoing 5 GB write
     /// or bulk deletion won't re-trigger duplicate alerts every 100 MB.
-    public func dismissActiveAlert(id: UUID) -> ProcessKey? {
+    public func dismissActiveAlert(id: UUID, at now: Date = Date()) -> ProcessKey? {
         if let key = sessions.first(where: { $0.value.id == id })?.key,
            var session = sessions[key]
         {
             let wasPausedKey = session.isPaused ? key : nil
+            if session.isPaused {
+                // Refresh lastWriteAt so resuming a long-paused process doesn't immediately expire, re-trigger, and double-log.
+                session.lastWriteAt = now
+            }
             session.isDismissed = true
             session.isPaused = false
             if session.hasTriggeredAlert {
@@ -240,10 +271,12 @@ public final class WriteSessionTracker {
         var events: [WriteAlertEvent] = []
         let activeKeysThisTick = Set(samples.map(\.key))
         let nowEpochSec = UInt64(max(0, now.timeIntervalSince1970))
-        let earlyLockOnBytes = min(
+        let compactionMinWriterBytes = min(
             settings.thresholdBytes,
             min(UInt64(10_000_000), max(UInt64(1_000_000), settings.thresholdBytes / 10))
         )
+        let logFloor = settings.logThresholdBytes > 0 ? settings.logThresholdBytes : UInt64.max
+        let earlyLockOnBytes = min(compactionMinWriterBytes, logFloor)
 
         // Phase 0: Update volume free baselines, prune unmounted volumes, and guard against sleep/wake gaps (>15s).
         var freedDeltaByMount: [String: (delta: UInt64, prevFree: UInt64, currentFree: UInt64, elapsed: TimeInterval)] = [:]
@@ -251,12 +284,8 @@ public final class WriteSessionTracker {
             let mountedNow = Set(volumeFreeBytes.keys)
             for oldMount in Array(volumeFreeBaselines.keys) where !mountedNow.contains(oldMount) {
                 volumeFreeBaselines.removeValue(forKey: oldMount)
-                if let del = deletionSessions.removeValue(forKey: oldMount), del.hasTriggeredAlert && !del.isDismissed {
-                    var completed = del
-                    completed.smoothedBytesPerSecond = 0
-                    let alert = makeDeletionAlert(from: completed, state: .completed)
-                    recordHistory(alert)
-                    events.append(.completed(alert))
+                if var del = deletionSessions.removeValue(forKey: oldMount) {
+                    finalizeDeletionSession(&del, at: now, includeQuiet: true, events: &events)
                 }
             }
 
@@ -299,11 +328,12 @@ public final class WriteSessionTracker {
                 if isFreshlySpawned {
                     dLogical = sample.logicalWrites
                     dPhysical = sample.physicalWrites
+                    elapsedSeconds = max(1.0, now.timeIntervalSince1970 - Double(sample.key.startTimeSec))
                 } else {
                     dLogical = 0
                     dPhysical = 0
+                    elapsedSeconds = 1.0
                 }
-                elapsedSeconds = 1.0
             }
 
             baselines[sample.key] = CounterBaseline(
@@ -333,6 +363,7 @@ public final class WriteSessionTracker {
                     existing.smoothedBytesPerSecond = existing.smoothedBytesPerSecond == 0
                         ? instantRate
                         : (existing.smoothedBytesPerSecond * 0.4 + instantRate * 0.6)
+                    existing.peakBytesPerSecond = max(existing.peakBytesPerSecond, instantRate)
                 } else {
                     existing.smoothedBytesPerSecond *= 0.35
                     if existing.smoothedBytesPerSecond < 1_000 {
@@ -388,6 +419,7 @@ public final class WriteSessionTracker {
                 cumulativeFreedBytes: 0,
                 kind: .write,
                 smoothedBytesPerSecond: instantRate,
+                peakBytesPerSecond: instantRate,
                 observedWritePaths: [],
                 observedFileSizes: [:],
                 lastSample: sample,
@@ -425,7 +457,7 @@ public final class WriteSessionTracker {
             let candidates = sessions.values.filter { session in
                 guard !session.isDismissed, !session.isPaused else { return false }
                 guard (writeDeltaThisTick[session.key] ?? 0) > 0 else { return false }
-                guard session.cumulativeBytes >= earlyLockOnBytes else { return false }
+                guard session.cumulativeBytes >= compactionMinWriterBytes else { return false }
                 guard let destPath = session.destination?.primaryPath, !destPath.isEmpty else { return false }
                 guard Self.mountPoint(for: destPath, availableMounts: availableMounts) == mount else { return false }
                 if hasTrashRemoval {
@@ -463,6 +495,8 @@ public final class WriteSessionTracker {
             if let match = chosen, var updated = sessions[match.key] {
                 updated.cumulativeFreedBytes &+= info.delta
                 updated.lastWriteAt = now
+                let reclaimRate = Double(info.delta) / info.elapsed
+                updated.peakBytesPerSecond = max(updated.peakBytesPerSecond, reclaimRate)
                 updated.kind = Self.classifyKind(
                     cumulativeWritten: updated.cumulativeBytes,
                     cumulativeFreed: updated.cumulativeFreedBytes,
@@ -509,18 +543,14 @@ public final class WriteSessionTracker {
                 if currentFree <= existing.baselineFreeBytes {
                     // Net free space dropped back to or below baseline (oscillation/reallocation).
                     deletionSessions.removeValue(forKey: mount)
-                    if existing.hasTriggeredAlert && !existing.isDismissed {
-                        existing.smoothedBytesPerSecond = 0
-                        let completed = makeDeletionAlert(from: existing, state: .completed)
-                        recordHistory(completed)
-                        events.append(.completed(completed))
-                    }
+                    finalizeDeletionSession(&existing, at: now, includeQuiet: false, events: &events)
                     continue
                 }
 
                 let netFreed = currentFree - existing.baselineFreeBytes
                 let grew = netFreed > existing.netFreedBytes
                 existing.netFreedBytes = netFreed
+                existing.peakNetFreedBytes = max(existing.peakNetFreedBytes, netFreed)
 
                 if let info = freedInfo, info.delta > 0 && grew {
                     existing.lastFreedAt = now
@@ -528,6 +558,7 @@ public final class WriteSessionTracker {
                     existing.smoothedBytesPerSecond = existing.smoothedBytesPerSecond == 0
                         ? rate
                         : (existing.smoothedBytesPerSecond * 0.4 + rate * 0.6)
+                    existing.peakBytesPerSecond = max(existing.peakBytesPerSecond, rate)
                 } else {
                     // Decay rate smoothly during idle window before completion.
                     existing.smoothedBytesPerSecond *= 0.35
@@ -541,6 +572,7 @@ public final class WriteSessionTracker {
                     continue
                 }
 
+                // Resolve quiet deletions early once they cross logThresholdBytes so FSEvents paths are still fresh.
                 if existing.netFreedBytes >= settings.thresholdBytes {
                     let resolved = resolver.resolveDeletion(
                         volumeMountPoint: mount,
@@ -575,6 +607,15 @@ public final class WriteSessionTracker {
                         events.append(wasTriggered ? .updated(alert) : .started(alert))
                     }
                 } else {
+                    if settings.logThresholdBytes > 0 && existing.netFreedBytes >= settings.logThresholdBytes && existing.destination == nil {
+                        let resolved = resolver.resolveDeletion(
+                            volumeMountPoint: mount,
+                            since: existing.startedAt,
+                            now: now
+                        )
+                        existing.origin = resolved.origin
+                        existing.destination = resolved.destination
+                    }
                     deletionSessions[mount] = existing
                 }
                 continue
@@ -591,7 +632,9 @@ public final class WriteSessionTracker {
                 baselineFreeBytes: info.prevFree,
                 lastFreedAt: now,
                 netFreedBytes: info.delta,
+                peakNetFreedBytes: info.delta,
                 smoothedBytesPerSecond: rate,
+                peakBytesPerSecond: rate,
                 origin: nil,
                 destination: nil,
                 hasTriggeredAlert: false,
@@ -619,6 +662,15 @@ public final class WriteSessionTracker {
                 let alert = makeDeletionAlert(from: del, state: .active)
                 events.append(.started(alert))
             } else {
+                if settings.logThresholdBytes > 0 && del.netFreedBytes >= settings.logThresholdBytes {
+                    let resolved = resolver.resolveDeletion(
+                        volumeMountPoint: mount,
+                        since: del.startedAt,
+                        now: now
+                    )
+                    del.origin = resolved.origin
+                    del.destination = resolved.destination
+                }
                 deletionSessions[mount] = del
             }
         }
@@ -636,6 +688,23 @@ public final class WriteSessionTracker {
                     let completed = makeAlert(from: session, state: .completed)
                     recordHistory(completed)
                     events.append(.completed(completed))
+                } else if session.hasTriggeredAlert && session.isDismissed {
+                    session.smoothedBytesPerSecond = 0
+                    let completed = makeAlert(from: session, state: .completed)
+                    recordHistory(completed)
+                    events.append(.logged(completed, alerted: true))
+                } else if !session.hasTriggeredAlert && !session.isDismissed && settings.logThresholdBytes > 0 {
+                    let magnitude = max(session.cumulativeBytes, session.cumulativeFreedBytes)
+                    if magnitude >= settings.logThresholdBytes {
+                        if session.destination == nil || session.destination?.primaryPath.isEmpty == true {
+                            if !applyResolution(to: &session, sample: session.lastSample, now: now) {
+                                continue
+                            }
+                        }
+                        guard !isWriteSessionExcluded(session, under: settings) else { continue }
+                        session.smoothedBytesPerSecond = 0
+                        events.append(.logged(makeAlert(from: session, state: .completed), alerted: false))
+                    }
                 }
             }
         }
@@ -646,12 +715,7 @@ public final class WriteSessionTracker {
             guard var del = deletionSessions[mount] else { continue }
             if now.timeIntervalSince(del.lastFreedAt) >= deletionIdleTimeout {
                 deletionSessions.removeValue(forKey: mount)
-                if del.hasTriggeredAlert && !del.isDismissed {
-                    del.smoothedBytesPerSecond = 0
-                    let completed = makeDeletionAlert(from: del, state: .completed)
-                    recordHistory(completed)
-                    events.append(.completed(completed))
-                }
+                finalizeDeletionSession(&del, at: now, includeQuiet: true, events: &events)
             }
         }
 
@@ -742,13 +806,128 @@ public final class WriteSessionTracker {
         return true
     }
 
+    private func isWriteSessionExcluded(_ session: ActiveSession, under checkSettings: MizanuSettings) -> Bool {
+        let destPath = session.destination?.primaryPath ?? ""
+        let destDir = session.destination?.directoryPath ?? ""
+        let originName = session.origin?.name ?? session.lastSample.name
+        let originExec = session.origin?.executablePath ?? session.lastSample.executablePath
+        return checkSettings.isMuted(processName: originName, executablePath: originExec)
+            || checkSettings.isMuted(processName: session.lastSample.name, executablePath: session.lastSample.executablePath)
+            || checkSettings.isIgnored(path: destPath)
+            || checkSettings.isIgnored(path: destDir)
+    }
+
+    private func isDeletionSessionExcluded(_ del: DeletionSession, under checkSettings: MizanuSettings) -> Bool {
+        let destPath = del.destination?.primaryPath ?? ""
+        let destDir = del.destination?.directoryPath ?? ""
+        let originName = del.origin?.name ?? ""
+        let originExec = del.origin?.executablePath ?? ""
+        return checkSettings.isMuted(processName: originName, executablePath: originExec)
+            || checkSettings.isIgnored(path: destPath)
+            || checkSettings.isIgnored(path: destDir)
+    }
+
+    private func finalizeDeletionSession(
+        _ del: inout DeletionSession,
+        at now: Date,
+        includeQuiet: Bool,
+        events: inout [WriteAlertEvent]
+    ) {
+        if del.hasTriggeredAlert && !del.isDismissed {
+            del.smoothedBytesPerSecond = 0
+            let completed = makeDeletionAlert(from: del, state: .completed)
+            recordHistory(completed)
+            events.append(.completed(completed))
+        } else if del.hasTriggeredAlert && del.isDismissed {
+            del.smoothedBytesPerSecond = 0
+            let completed = makeDeletionAlert(from: del, state: .completed)
+            recordHistory(completed)
+            events.append(.logged(completed, alerted: true))
+        } else if includeQuiet && !del.hasTriggeredAlert && !del.isDismissed && settings.logThresholdBytes > 0
+            && del.netFreedBytes >= settings.logThresholdBytes
+        {
+            if del.destination == nil {
+                let resolved = resolver.resolveDeletion(
+                    volumeMountPoint: del.mountPoint,
+                    since: del.startedAt,
+                    now: now
+                )
+                del.origin = resolved.origin
+                del.destination = resolved.destination
+            }
+            guard !isDeletionSessionExcluded(del, under: settings) else { return }
+            del.smoothedBytesPerSecond = 0
+            events.append(.logged(makeDeletionAlert(from: del, state: .completed), alerted: false))
+        }
+    }
+
+    private func finalizeWriteSessionForShutdown(
+        _ session: inout ActiveSession,
+        at now: Date,
+        events: inout [WriteAlertEvent]
+    ) {
+        if session.hasTriggeredAlert {
+            session.smoothedBytesPerSecond = 0
+            let completed = makeAlert(from: session, state: .completed)
+            recordHistory(completed)
+            events.append(.logged(completed, alerted: true))
+        } else if !session.isDismissed && settings.logThresholdBytes > 0 {
+            let magnitude = max(session.cumulativeBytes, session.cumulativeFreedBytes)
+            if magnitude >= settings.logThresholdBytes {
+                if session.destination == nil || session.destination?.primaryPath.isEmpty == true {
+                    if !applyResolution(to: &session, sample: session.lastSample, now: now) {
+                        return
+                    }
+                }
+                guard !isWriteSessionExcluded(session, under: settings) else { return }
+                session.smoothedBytesPerSecond = 0
+                events.append(.logged(makeAlert(from: session, state: .completed), alerted: false))
+            }
+        }
+    }
+
+    private func finalizeDeletionSessionForShutdown(
+        _ del: inout DeletionSession,
+        at now: Date,
+        events: inout [WriteAlertEvent]
+    ) {
+        if del.hasTriggeredAlert {
+            del.smoothedBytesPerSecond = 0
+            let completed = makeDeletionAlert(from: del, state: .completed)
+            recordHistory(completed)
+            events.append(.logged(completed, alerted: true))
+        } else if !del.isDismissed && settings.logThresholdBytes > 0 && del.netFreedBytes >= settings.logThresholdBytes {
+            if del.destination == nil {
+                let resolved = resolver.resolveDeletion(
+                    volumeMountPoint: del.mountPoint,
+                    since: del.startedAt,
+                    now: now
+                )
+                del.origin = resolved.origin
+                del.destination = resolved.destination
+            }
+            guard !isDeletionSessionExcluded(del, under: settings) else { return }
+            del.smoothedBytesPerSecond = 0
+            events.append(.logged(makeDeletionAlert(from: del, state: .completed), alerted: false))
+        }
+    }
+
     private func makeAlert(from session: ActiveSession, state: WriteAlert.State) -> WriteAlert {
         let origin = session.origin ?? ProcessOrigin(
             key: session.key,
             name: session.lastSample.name,
             executablePath: session.lastSample.executablePath
         )
-        let destination = session.destination ?? .unknown
+        var destination = session.destination ?? .unknown
+        if state == .completed && (destination.displayPath == "Resolving path…" || destination.displayPath.isEmpty) {
+            destination = WriteDestination(
+                primaryPath: destination.primaryPath,
+                directoryPath: destination.directoryPath,
+                displayPath: "Unknown path",
+                volumeName: destination.volumeName,
+                fileCount: destination.fileCount
+            )
+        }
         return WriteAlert(
             id: session.id,
             sessionKey: session.key,
@@ -758,6 +937,7 @@ public final class WriteSessionTracker {
             bytesWritten: session.cumulativeBytes,
             bytesFreed: session.cumulativeFreedBytes,
             bytesPerSecond: state == .completed ? 0 : session.smoothedBytesPerSecond,
+            peakBytesPerSecond: session.peakBytesPerSecond,
             startedAt: session.startedAt,
             lastUpdatedAt: session.lastWriteAt,
             state: state
@@ -777,6 +957,9 @@ public final class WriteSessionTracker {
             volumeName: "Macintosh HD",
             fileCount: 0
         )
+        let reportedFreed = (state == .completed && del.hasTriggeredAlert)
+            ? max(del.netFreedBytes, del.peakNetFreedBytes)
+            : del.netFreedBytes
         return WriteAlert(
             id: del.id,
             sessionKey: del.syntheticKey,
@@ -784,8 +967,9 @@ public final class WriteSessionTracker {
             origin: origin,
             destination: destination,
             bytesWritten: 0,
-            bytesFreed: del.netFreedBytes,
+            bytesFreed: reportedFreed,
             bytesPerSecond: state == .completed ? 0 : del.smoothedBytesPerSecond,
+            peakBytesPerSecond: del.peakBytesPerSecond,
             startedAt: del.startedAt,
             lastUpdatedAt: del.lastFreedAt,
             state: state

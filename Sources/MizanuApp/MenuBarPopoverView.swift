@@ -168,6 +168,7 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(TactilePillButtonStyle(horizontalPadding: 7, verticalPadding: 2, baseOpacity: 0.0))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .help("Clear popover list (daily JSONL logs are kept)")
                 }
             }
 
