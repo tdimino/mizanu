@@ -16,6 +16,7 @@ final class WriteAlertPanelController {
 
     private var hideGeneration: Int = 0
     private var isHiding: Bool = false
+    private var lastMeasuredContentHeight: CGFloat = 200
     private var anchoredScreen: NSScreen?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
 
@@ -117,10 +118,13 @@ final class WriteAlertPanelController {
 
         // Keep ONE persistent NSHostingView so SwiftUI preserves @Observable identity,
         // hover tracking areas, open Menus, and text selections across 1s updates.
-        let root = WriteAlertStackView(viewModel: viewModel) { [weak self] in
+        let root = WriteAlertStackView(viewModel: viewModel) { [weak self] measuredHeight in
             Task { @MainActor [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible else { return }
-                self.resizeAndPositionIfNeeded(panel)
+                guard let self, let panel = self.panel else { return }
+                self.lastMeasuredContentHeight = measuredHeight
+                if panel.isVisible {
+                    self.resizeAndPositionIfNeeded(panel)
+                }
             }
         }
         let hosting = NSHostingView(rootView: root)
@@ -141,13 +145,12 @@ final class WriteAlertPanelController {
     }
 
     private func resizeAndPositionIfNeeded(_ panel: NSPanel) {
-        guard let hosting = hostingView else { return }
         let screen = anchoredScreen ?? preferredScreen()
         guard let visibleFrame = screen?.visibleFrame else { return }
 
-        hosting.layoutSubtreeIfNeeded()
+        hostingView?.layoutSubtreeIfNeeded()
         let maxHeight = max(240, visibleFrame.height - 28)
-        let fittingHeight = hosting.fittingSize.height
+        let fittingHeight = max(lastMeasuredContentHeight, hostingView?.fittingSize.height ?? 0)
         let targetHeight = max(160, min(maxHeight, fittingHeight))
 
         let marginRight: CGFloat = 2 // shadow padding inside view provides visual inset
@@ -167,7 +170,7 @@ final class WriteAlertPanelController {
 
 struct WriteAlertStackView: View {
     let viewModel: MizanuViewModel
-    let onLayoutChange: () -> Void
+    let onContentHeightChange: (CGFloat) -> Void
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -182,11 +185,15 @@ struct WriteAlertStackView: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
             .padding(.bottom, 22)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if newHeight > 0 {
+                    onContentHeightChange(newHeight)
+                }
+            }
         }
         .frame(width: 408)
-        .onChange(of: viewModel.visibleHUDAlerts.count) { _, _ in
-            onLayoutChange()
-        }
     }
 }
 
@@ -335,55 +342,66 @@ struct WriteAlertCardView: View {
                     .foregroundStyle(.red)
             }
 
-            // Action Buttons
-            HStack(spacing: 6) {
-                if !alert.destination.primaryPath.isEmpty && !isSimulated {
-                    Button {
-                        viewModel.revealInFinder(path: alert.destination.primaryPath)
-                    } label: {
-                        Label(isDeletion ? "Open Folder" : "Reveal", systemImage: "folder")
+            // Action Buttons (omit entire row when no actions apply, e.g. simulated preview)
+            let canReveal = !alert.destination.primaryPath.isEmpty && !isSimulated
+            let canPause = alert.origin.key.pid > 1 && alert.state != .completed
+            let canMute = !isSimulated && alert.origin.key.pid != 0 && !alert.origin.name.isEmpty
+            let ignoreDir = alert.destination.directoryPath.isEmpty ? alert.destination.primaryPath : alert.destination.directoryPath
+            let canIgnoreFolder = !isSimulated && !ignoreDir.isEmpty && !LiveDestinationResolver.isTooBroadDirectory(ignoreDir)
+
+            if canReveal || canPause || canMute || canIgnoreFolder {
+                HStack(spacing: 6) {
+                    if canReveal {
+                        Button {
+                            let targetPath = isDeletion && !alert.destination.directoryPath.isEmpty
+                                ? alert.destination.directoryPath
+                                : alert.destination.primaryPath
+                            viewModel.revealInFinder(path: targetPath, preferOpenDirectory: isDeletion)
+                        } label: {
+                            Label(isDeletion ? "Open Folder" : "Reveal", systemImage: "folder")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if canPause {
+                        Button {
+                            viewModel.togglePauseProcess(for: alert)
+                        } label: {
+                            Label(
+                                alert.state == .paused ? "Resume" : "Pause",
+                                systemImage: alert.state == .paused ? "play.fill" : "pause.fill"
+                            )
                             .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if alert.origin.key.pid > 0 && alert.state != .completed {
-                    Button {
-                        viewModel.togglePauseProcess(for: alert)
-                    } label: {
-                        Label(
-                            alert.state == .paused ? "Resume" : "Pause",
-                            systemImage: alert.state == .paused ? "play.fill" : "pause.fill"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(alert.state == .paused ? .green : .orange)
-                    .controlSize(.small)
-                }
-
-                Spacer()
-
-                if !isSimulated {
-                    Menu {
-                        if alert.origin.key.pid > 0 {
-                            Button("Mute \"\(alert.origin.name)\"") {
-                                viewModel.muteProcess(alert.origin)
-                            }
                         }
-                        if !alert.destination.directoryPath.isEmpty {
-                            Button("Ignore folder \(ByteFormatting.abbreviateHomePath(alert.destination.directoryPath))") {
-                                viewModel.ignoreFolder(alert.destination)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "bell.slash")
-                            .font(.caption)
+                        .buttonStyle(.bordered)
+                        .tint(alert.state == .paused ? .green : .orange)
+                        .controlSize(.small)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Mute this app or folder")
+
+                    Spacer()
+
+                    if canMute || canIgnoreFolder {
+                        Menu {
+                            if canMute {
+                                Button("Mute \"\(alert.origin.name)\"") {
+                                    viewModel.muteProcess(alert.origin)
+                                }
+                            }
+                            if canIgnoreFolder {
+                                Button("Ignore folder \(ByteFormatting.abbreviateHomePath(ignoreDir))") {
+                                    viewModel.ignoreFolder(alert.destination)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "bell.slash")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Mute this app or folder")
+                    }
                 }
             }
         }
@@ -414,7 +432,11 @@ struct WriteAlertCardView: View {
 
     private var statusBadge: some View {
         HStack(spacing: 5) {
-            if isDeletion {
+            if alert.state == .paused {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(statusColor)
+            } else if isDeletion {
                 Image(systemName: alert.state == .completed ? "sparkles" : "trash.fill")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(statusColor)
@@ -434,47 +456,32 @@ struct WriteAlertCardView: View {
     }
 
     private var statusTitle: String {
+        if alert.state == .paused {
+            return "PAUSED"
+        }
         if isDeletion {
-            switch alert.state {
-            case .active: return "DELETING"
-            case .paused: return "PAUSED"
-            case .completed: return "SPACE FREED"
-            }
+            return alert.state == .active ? "DELETING" : "SPACE FREED"
         }
-        switch alert.state {
-        case .active: return "LARGE WRITE"
-        case .paused: return "PAUSED"
-        case .completed: return "WRITE COMPLETE"
-        }
+        return alert.state == .active ? "LARGE WRITE" : "WRITE COMPLETE"
     }
 
     private var statusColor: Color {
+        if alert.state == .paused {
+            return .orange
+        }
         if isDeletion {
-            switch alert.state {
-            case .active: return .teal
-            case .paused: return .yellow
-            case .completed: return .mint
-            }
+            return .teal
         }
-        switch alert.state {
-        case .active: return .orange
-        case .paused: return .yellow
-        case .completed: return .orange
-        }
+        return .orange
     }
 
     private var borderColor: Color {
+        if alert.state == .paused {
+            return .orange.opacity(0.50)
+        }
         if isDeletion {
-            switch alert.state {
-            case .active: return .teal.opacity(0.55)
-            case .paused: return .yellow.opacity(0.45)
-            case .completed: return .mint.opacity(0.45)
-            }
+            return .teal.opacity(alert.state == .active ? 0.55 : 0.42)
         }
-        switch alert.state {
-        case .active: return .orange.opacity(0.45)
-        case .paused: return .yellow.opacity(0.45)
-        case .completed: return Color.primary.opacity(0.12)
-        }
+        return alert.state == .active ? .orange.opacity(0.45) : Color.primary.opacity(0.12)
     }
 }

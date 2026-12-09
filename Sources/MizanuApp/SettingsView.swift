@@ -13,8 +13,8 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Write Alert Threshold") {
-                Picker("Trigger popup when a process writes at least", selection: thresholdMBBinding) {
+            Section("Activity Alert Threshold") {
+                Picker("Trigger popup when at least this much is written or freed", selection: thresholdMBBinding) {
                     ForEach(thresholdPresetsMB, id: \.self) { mb in
                         Text(ByteFormatting.formatBytes(mb * 1_000_000)).tag(mb)
                     }
@@ -24,6 +24,14 @@ struct SettingsView: View {
                     ForEach(PopupPresentationMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
+                }
+
+                if !viewModel.canUseUserNotifications
+                    && (viewModel.settings.popupMode == .macOSNotification || viewModel.settings.popupMode == .both)
+                {
+                    Text("macOS Notifications require running the packaged Mizanu.app bundle.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
 
                 if viewModel.notificationsDenied
@@ -44,7 +52,7 @@ struct SettingsView: View {
                 }
 
                 HStack {
-                    Text("Auto-dismiss HUD after write finishes")
+                    Text("Auto-dismiss HUD after activity finishes")
                     Spacer()
                     Stepper(
                         value: $viewModel.settings.autoDismissSeconds,
@@ -168,8 +176,18 @@ struct SettingsView: View {
                     Button("Add") {
                         let trimmed = newIgnoredFolder.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
-                        if !viewModel.settings.ignoredPathPrefixes.contains(trimmed) {
-                            viewModel.settings.ignoredPathPrefixes.append(trimmed)
+                        let expanded = (trimmed as NSString).expandingTildeInPath
+                        guard !LiveDestinationResolver.isTooBroadDirectory(expanded) else {
+                            newIgnoredFolder = ""
+                            return
+                        }
+                        let normalizedNew = ByteFormatting.normalizeDataVolumePath(expanded).lowercased()
+                        let exists = viewModel.settings.ignoredPathPrefixes.contains { existing in
+                            let ex = (existing.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+                            return ByteFormatting.normalizeDataVolumePath(ex).lowercased() == normalizedNew
+                        }
+                        if !exists {
+                            viewModel.settings.ignoredPathPrefixes.append(ByteFormatting.abbreviateHomePath(expanded))
                         }
                         newIgnoredFolder = ""
                     }

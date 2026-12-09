@@ -41,8 +41,10 @@ public final class WriteSessionTracker {
         let mountPoint: String
         let syntheticKey: ProcessKey
         let startedAt: Date
+        /// Free bytes on this mount right before the deletion burst began (guards against +/- oscillation).
+        let baselineFreeBytes: UInt64
         var lastFreedAt: Date
-        var cumulativeFreedBytes: UInt64
+        var netFreedBytes: UInt64
         var smoothedBytesPerSecond: Double
         var origin: ProcessOrigin?
         var destination: WriteDestination?
@@ -243,20 +245,40 @@ public final class WriteSessionTracker {
             min(UInt64(10_000_000), max(UInt64(1_000_000), settings.thresholdBytes / 10))
         )
 
-        // Compute per-mount freed space delta on this tick.
-        var freedDeltaByMount: [String: (delta: UInt64, elapsed: TimeInterval)] = [:]
-        for (mount, currentFree) in volumeFreeBytes {
-            if let prev = volumeFreeBaselines[mount] {
-                let delta = currentFree > prev.freeBytes ? (currentFree - prev.freeBytes) : 0
-                let elapsed = max(0.2, now.timeIntervalSince(prev.seenAt))
-                if delta > 0 {
-                    freedDeltaByMount[mount] = (delta, elapsed)
+        // Phase 0: Update volume free baselines, prune unmounted volumes, and guard against sleep/wake gaps (>15s).
+        var freedDeltaByMount: [String: (delta: UInt64, prevFree: UInt64, currentFree: UInt64, elapsed: TimeInterval)] = [:]
+        if !volumeFreeBytes.isEmpty {
+            let mountedNow = Set(volumeFreeBytes.keys)
+            for oldMount in Array(volumeFreeBaselines.keys) where !mountedNow.contains(oldMount) {
+                volumeFreeBaselines.removeValue(forKey: oldMount)
+                if let del = deletionSessions.removeValue(forKey: oldMount), del.hasTriggeredAlert && !del.isDismissed {
+                    var completed = del
+                    completed.smoothedBytesPerSecond = 0
+                    let alert = makeDeletionAlert(from: completed, state: .completed)
+                    recordHistory(alert)
+                    events.append(.completed(alert))
                 }
             }
-            volumeFreeBaselines[mount] = (currentFree, now)
+
+            for (mount, currentFree) in volumeFreeBytes {
+                if let prev = volumeFreeBaselines[mount] {
+                    let elapsed = now.timeIntervalSince(prev.seenAt)
+                    // After sleep/wake or missed ticks (>15s gap), re-baseline silently to avoid stale jumps.
+                    if elapsed <= 15.0 {
+                        let safeElapsed = max(0.2, elapsed)
+                        let delta = currentFree > prev.freeBytes ? (currentFree - prev.freeBytes) : 0
+                        if delta > 0 {
+                            freedDeltaByMount[mount] = (delta, prev.freeBytes, currentFree, safeElapsed)
+                        }
+                    }
+                }
+                volumeFreeBaselines[mount] = (currentFree, now)
+            }
         }
 
-        var claimedMountsForCompaction = Set<String>()
+        // Phase 1: Update & resolve all write sessions first (WITHOUT claiming mount deletions yet).
+        var writeDeltaThisTick: [ProcessKey: UInt64] = [:]
+        var touchedWriteKeys: [ProcessKey] = []
 
         for sample in samples {
             let dLogical: UInt64
@@ -304,19 +326,9 @@ public final class WriteSessionTracker {
                 existing.cumulativeBytes = newCumulative
                 existing.lastSample = sample
 
-                // Check if net free space increased on the destination's mount during this rewrite/compaction.
-                let mount = mountPoint(for: existing.destination?.primaryPath)
-                let mountFreed = freedDeltaByMount[mount]?.delta ?? 0
-                if mountFreed > 0 && (effectiveDelta > 0 || existing.cumulativeBytes >= earlyLockOnBytes) {
-                    existing.cumulativeFreedBytes &+= mountFreed
-                    if existing.cumulativeFreedBytes >= minCompactionReclaimThreshold {
-                        existing.kind = .deletion
-                        claimedMountsForCompaction.insert(mount)
-                    }
-                }
-
                 if effectiveDelta > 0 {
                     existing.lastWriteAt = now
+                    writeDeltaThisTick[sample.key] = effectiveDelta
                     let instantRate = Double(effectiveDelta) / elapsedSeconds
                     existing.smoothedBytesPerSecond = existing.smoothedBytesPerSecond == 0
                         ? instantRate
@@ -345,21 +357,16 @@ public final class WriteSessionTracker {
                     }
                 }
 
-                let crossedThreshold = existing.cumulativeBytes >= settings.thresholdBytes
-                    || existing.cumulativeFreedBytes >= settings.thresholdBytes
-                if crossedThreshold {
-                    let wasTriggered = existing.hasTriggeredAlert
-                    existing.hasTriggeredAlert = true
-                    sessions[sample.key] = existing
-                    let willExpireThisTick = !existing.isPaused
-                        && now.timeIntervalSince(existing.lastWriteAt) >= idleTimeoutSeconds
-                    if !willExpireThisTick && (!wasTriggered || effectiveDelta > 0 || mountFreed > 0 || existing.smoothedBytesPerSecond > 0) {
-                        let alert = makeAlert(from: existing, state: existing.isPaused ? .paused : .active)
-                        events.append(wasTriggered ? .updated(alert) : .started(alert))
-                    }
-                } else {
-                    sessions[sample.key] = existing
-                }
+                // Dynamically re-evaluate kind so a huge write cannot stay permanently stuck as .deletion
+                // if writes far outgrow earlier reclaimed space.
+                existing.kind = Self.classifyKind(
+                    cumulativeWritten: existing.cumulativeBytes,
+                    cumulativeFreed: existing.cumulativeFreedBytes,
+                    reclaimThreshold: minCompactionReclaimThreshold
+                )
+
+                sessions[sample.key] = existing
+                touchedWriteKeys.append(sample.key)
                 continue
             }
 
@@ -397,60 +404,201 @@ public final class WriteSessionTracker {
                 }
             }
 
-            let mount = mountPoint(for: session.destination?.primaryPath)
-            if let mountFreed = freedDeltaByMount[mount]?.delta, mountFreed >= minCompactionReclaimThreshold {
-                session.cumulativeFreedBytes = mountFreed
-                session.kind = .deletion
-                claimedMountsForCompaction.insert(mount)
+            writeDeltaThisTick[sample.key] = initialEffective
+            sessions[sample.key] = session
+            touchedWriteKeys.append(sample.key)
+        }
+
+        // Phase 2: Select AT MOST ONE compaction candidate per mount (never broadcast to multiple writers,
+        // never let unresolved <10MB writers or dismissed/paused/idle sessions hijack unrelated deletions).
+        var claimedMountsForCompaction = Set<String>()
+        var compactionUpdatedKeys = Set<ProcessKey>()
+        let availableMounts = Array(volumeFreeBytes.keys)
+
+        for (mount, info) in freedDeltaByMount where info.delta >= minCompactionReclaimThreshold {
+            let removals = resolver.recentRemovalPaths(
+                volumeMountPoint: mount,
+                since: now.addingTimeInterval(-3.0)
+            )
+            let hasTrashRemoval = removals.contains(where: { LiveDestinationResolver.isTrashPath($0) })
+
+            let candidates = sessions.values.filter { session in
+                guard !session.isDismissed, !session.isPaused else { return false }
+                guard (writeDeltaThisTick[session.key] ?? 0) > 0 else { return false }
+                guard session.cumulativeBytes >= earlyLockOnBytes else { return false }
+                guard let destPath = session.destination?.primaryPath, !destPath.isEmpty else { return false }
+                guard Self.mountPoint(for: destPath, availableMounts: availableMounts) == mount else { return false }
+                if hasTrashRemoval {
+                    let name = (session.origin?.name ?? session.lastSample.name).lowercased()
+                    if !name.contains("finder") { return false }
+                }
+                return true
             }
 
-            if session.cumulativeBytes >= settings.thresholdBytes || session.cumulativeFreedBytes >= settings.thresholdBytes {
-                session.hasTriggeredAlert = true
-                sessions[sample.key] = session
-                let alert = makeAlert(from: session, state: .active)
-                events.append(.started(alert))
+            guard !candidates.isEmpty else { continue }
+
+            let chosen: ActiveSession?
+            if !removals.isEmpty {
+                // Require directory overlap between the writer's destination and actual FSEvents removals
+                // so a concurrent Chrome download never absorbs an unrelated `rm -rf` on `/`.
+                let overlapping = candidates.filter { session in
+                    guard let dir = session.destination?.directoryPath,
+                          !dir.isEmpty,
+                          !LiveDestinationResolver.isTooBroadDirectory(dir) else {
+                        return false
+                    }
+                    let prefix = dir.hasSuffix("/") ? dir : dir + "/"
+                    return removals.contains { r in
+                        r == dir || r.hasPrefix(prefix) || (r as NSString).deletingLastPathComponent == dir
+                    }
+                }
+                chosen = overlapping.max(by: { (writeDeltaThisTick[$0.key] ?? 0) < (writeDeltaThisTick[$1.key] ?? 0) })
+            } else if candidates.count == 1 {
+                // In-place compaction (e.g., SQLite VACUUM) produces no FSEvents removals; allow only when unique.
+                chosen = candidates[0]
             } else {
-                sessions[sample.key] = session
+                chosen = nil
+            }
+
+            if let match = chosen, var updated = sessions[match.key] {
+                updated.cumulativeFreedBytes &+= info.delta
+                updated.lastWriteAt = now
+                updated.kind = Self.classifyKind(
+                    cumulativeWritten: updated.cumulativeBytes,
+                    cumulativeFreed: updated.cumulativeFreedBytes,
+                    reclaimThreshold: minCompactionReclaimThreshold
+                )
+                sessions[match.key] = updated
+                if updated.kind == .deletion {
+                    claimedMountsForCompaction.insert(mount)
+                    compactionUpdatedKeys.insert(match.key)
+                }
             }
         }
 
-        // Process pure bulk deletions (unclaimed volume free-space jumps >= threshold).
-        let minDeletionStartDelta: UInt64 = 2_000_000 // 2 MB floor avoids tiny APFS metadata noise
-        for (mount, info) in freedDeltaByMount {
-            guard !claimedMountsForCompaction.contains(mount) else { continue }
-            guard info.delta >= minDeletionStartDelta else { continue }
+        // Phase 3: Emit .started / .updated for active write & compaction sessions.
+        for key in touchedWriteKeys {
+            guard var session = sessions[key], !session.isDismissed else { continue }
+            let effectiveDelta = writeDeltaThisTick[key] ?? 0
+            let gainedCompaction = compactionUpdatedKeys.contains(key)
+            let crossedThreshold = session.cumulativeBytes >= settings.thresholdBytes
+                || session.cumulativeFreedBytes >= settings.thresholdBytes
 
-            let rate = Double(info.delta) / info.elapsed
-            var del: DeletionSession
-            if var existing = deletionSessions[mount] {
-                existing.cumulativeFreedBytes &+= info.delta
-                existing.lastFreedAt = now
-                existing.smoothedBytesPerSecond = existing.smoothedBytesPerSecond == 0
-                    ? rate
-                    : (existing.smoothedBytesPerSecond * 0.4 + rate * 0.6)
-                del = existing
-            } else {
-                del = DeletionSession(
-                    id: UUID(),
-                    mountPoint: mount,
-                    syntheticKey: ProcessKey(pid: -1, startTimeSec: nowEpochSec, startAbsTime: 0),
-                    startedAt: now,
-                    lastFreedAt: now,
-                    cumulativeFreedBytes: info.delta,
-                    smoothedBytesPerSecond: rate,
-                    origin: nil,
-                    destination: nil,
-                    hasTriggeredAlert: false,
-                    isDismissed: false
-                )
+            if crossedThreshold {
+                let wasTriggered = session.hasTriggeredAlert
+                session.hasTriggeredAlert = true
+                sessions[key] = session
+
+                let willExpireThisTick = !session.isPaused
+                    && now.timeIntervalSince(session.lastWriteAt) >= idleTimeoutSeconds
+                if !willExpireThisTick && (!wasTriggered || effectiveDelta > 0 || gainedCompaction || session.smoothedBytesPerSecond > 0) {
+                    let alert = makeAlert(from: session, state: session.isPaused ? .paused : .active)
+                    events.append(wasTriggered ? .updated(alert) : .started(alert))
+                }
             }
+        }
 
-            if del.isDismissed {
-                deletionSessions[mount] = del
+        // Phase 4: Process pure bulk deletions using NET free bytes above baselineFreeBytes
+        // (prevents temp-file +/- oscillation from ratcheting up to 100 MB with 0 net bytes freed).
+        let minDeletionStartDelta: UInt64 = 2_000_000
+        for (mount, currentFree) in volumeFreeBytes {
+            guard !claimedMountsForCompaction.contains(mount) else { continue }
+            let freedInfo = freedDeltaByMount[mount]
+
+            if var existing = deletionSessions[mount] {
+                if currentFree <= existing.baselineFreeBytes {
+                    // Net free space dropped back to or below baseline (oscillation/reallocation).
+                    deletionSessions.removeValue(forKey: mount)
+                    if existing.hasTriggeredAlert && !existing.isDismissed {
+                        existing.smoothedBytesPerSecond = 0
+                        let completed = makeDeletionAlert(from: existing, state: .completed)
+                        recordHistory(completed)
+                        events.append(.completed(completed))
+                    }
+                    continue
+                }
+
+                let netFreed = currentFree - existing.baselineFreeBytes
+                let grew = netFreed > existing.netFreedBytes
+                existing.netFreedBytes = netFreed
+
+                if let info = freedInfo, info.delta > 0 && grew {
+                    existing.lastFreedAt = now
+                    let rate = Double(info.delta) / info.elapsed
+                    existing.smoothedBytesPerSecond = existing.smoothedBytesPerSecond == 0
+                        ? rate
+                        : (existing.smoothedBytesPerSecond * 0.4 + rate * 0.6)
+                } else {
+                    // Decay rate smoothly during idle window before completion.
+                    existing.smoothedBytesPerSecond *= 0.35
+                    if existing.smoothedBytesPerSecond < 1_000 {
+                        existing.smoothedBytesPerSecond = 0
+                    }
+                }
+
+                if existing.isDismissed {
+                    deletionSessions[mount] = existing
+                    continue
+                }
+
+                if existing.netFreedBytes >= settings.thresholdBytes {
+                    let resolved = resolver.resolveDeletion(
+                        volumeMountPoint: mount,
+                        since: existing.startedAt,
+                        now: now
+                    )
+                    // Preserve previously resolved folder/origin if trailing APFS reclamation ticks have empty FSEvents.
+                    if resolved.destination.fileCount > 0 || existing.destination == nil {
+                        existing.origin = resolved.origin
+                        existing.destination = resolved.destination
+                    }
+
+                    let checkOrigin = existing.origin ?? resolved.origin
+                    let checkDest = existing.destination ?? resolved.destination
+                    if settings.isMuted(processName: checkOrigin.name, executablePath: checkOrigin.executablePath)
+                        || settings.isIgnored(path: checkDest.primaryPath)
+                        || settings.isIgnored(path: checkDest.directoryPath)
+                    {
+                        if existing.hasTriggeredAlert {
+                            events.append(.dismissed(existing.id))
+                        }
+                        deletionSessions.removeValue(forKey: mount)
+                        continue
+                    }
+
+                    let wasTriggered = existing.hasTriggeredAlert
+                    existing.hasTriggeredAlert = true
+                    deletionSessions[mount] = existing
+                    let willExpireIdle = now.timeIntervalSince(existing.lastFreedAt) >= min(idleTimeoutSeconds, 5.0)
+                    if !willExpireIdle && (!wasTriggered || grew || existing.smoothedBytesPerSecond > 0) {
+                        let alert = makeDeletionAlert(from: existing, state: .active)
+                        events.append(wasTriggered ? .updated(alert) : .started(alert))
+                    }
+                } else {
+                    deletionSessions[mount] = existing
+                }
                 continue
             }
 
-            if del.cumulativeFreedBytes >= settings.thresholdBytes {
+            // No existing deletion session for this mount: start one only on a meaningful free-space jump.
+            guard let info = freedInfo, info.delta >= minDeletionStartDelta else { continue }
+            let rate = Double(info.delta) / info.elapsed
+            var del = DeletionSession(
+                id: UUID(),
+                mountPoint: mount,
+                syntheticKey: ProcessKey(pid: -1, startTimeSec: nowEpochSec, startAbsTime: 0),
+                startedAt: now,
+                baselineFreeBytes: info.prevFree,
+                lastFreedAt: now,
+                netFreedBytes: info.delta,
+                smoothedBytesPerSecond: rate,
+                origin: nil,
+                destination: nil,
+                hasTriggeredAlert: false,
+                isDismissed: false
+            )
+
+            if del.netFreedBytes >= settings.thresholdBytes {
                 let resolved = resolver.resolveDeletion(
                     volumeMountPoint: mount,
                     since: del.startedAt,
@@ -463,26 +611,20 @@ public final class WriteSessionTracker {
                     || settings.isIgnored(path: resolved.destination.primaryPath)
                     || settings.isIgnored(path: resolved.destination.directoryPath)
                 {
-                    if del.hasTriggeredAlert {
-                        events.append(.dismissed(del.id))
-                    }
-                    deletionSessions.removeValue(forKey: mount)
                     continue
                 }
 
-                let wasTriggered = del.hasTriggeredAlert
                 del.hasTriggeredAlert = true
                 deletionSessions[mount] = del
                 let alert = makeDeletionAlert(from: del, state: .active)
-                events.append(wasTriggered ? .updated(alert) : .started(alert))
+                events.append(.started(alert))
             } else {
                 deletionSessions[mount] = del
             }
         }
 
-        // Expire idle or exited write sessions.
-        let keysToCheck = Array(sessions.keys)
-        for key in keysToCheck {
+        // Phase 5: Expire idle or exited write sessions.
+        for key in Array(sessions.keys) {
             guard var session = sessions[key] else { continue }
             let processExited = !activeKeysThisTick.contains(key)
             let isIdle = !session.isPaused && now.timeIntervalSince(session.lastWriteAt) >= idleTimeoutSeconds
@@ -498,12 +640,11 @@ public final class WriteSessionTracker {
             }
         }
 
-        // Expire idle deletion sessions.
+        // Phase 6: Expire idle deletion sessions.
         let deletionIdleTimeout = min(idleTimeoutSeconds, 5.0)
         for mount in Array(deletionSessions.keys) {
             guard var del = deletionSessions[mount] else { continue }
-            let isIdle = now.timeIntervalSince(del.lastFreedAt) >= deletionIdleTimeout
-            if isIdle {
+            if now.timeIntervalSince(del.lastFreedAt) >= deletionIdleTimeout {
                 deletionSessions.removeValue(forKey: mount)
                 if del.hasTriggeredAlert && !del.isDismissed {
                     del.smoothedBytesPerSecond = 0
@@ -530,13 +671,30 @@ public final class WriteSessionTracker {
         min(UInt64(50_000_000), max(UInt64(5_000_000), settings.thresholdBytes / 2))
     }
 
-    private func mountPoint(for path: String?) -> String {
-        guard let path, path.hasPrefix("/Volumes/") else { return "/" }
-        let comps = (path as NSString).pathComponents
-        if comps.count >= 3 {
-            return NSString.path(withComponents: Array(comps[0...2]))
+    private static func classifyKind(
+        cumulativeWritten: UInt64,
+        cumulativeFreed: UInt64,
+        reclaimThreshold: UInt64
+    ) -> DiskActivityKind {
+        guard cumulativeFreed >= reclaimThreshold else { return .write }
+        // Require reclaimed space to remain meaningful relative to bytes written so a 5 GB download
+        // doesn't stay stuck as .deletion if it happened to reclaim 50 MB early on.
+        return cumulativeFreed >= (cumulativeWritten / 2) ? .deletion : .write
+    }
+
+    private static func mountPoint(for path: String?, availableMounts: [String]) -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        let normalized = ByteFormatting.normalizeDataVolumePath(path)
+
+        // Longest-prefix match against active mount points (handles external volumes cleanly).
+        let sortedMounts = availableMounts.sorted { $0.count > $1.count }
+        for mount in sortedMounts {
+            if mount == "/" { continue }
+            if normalized == mount || normalized.hasPrefix(mount + "/") {
+                return mount
+            }
         }
-        return "/"
+        return availableMounts.contains("/") ? "/" : nil
     }
 
     private func applyResolution(to session: inout ActiveSession, sample: ProcessWriteSample, now: Date) -> Bool {
@@ -626,7 +784,7 @@ public final class WriteSessionTracker {
             origin: origin,
             destination: destination,
             bytesWritten: 0,
-            bytesFreed: del.cumulativeFreedBytes,
+            bytesFreed: del.netFreedBytes,
             bytesPerSecond: state == .completed ? 0 : del.smoothedBytesPerSecond,
             startedAt: del.startedAt,
             lastUpdatedAt: del.lastFreedAt,

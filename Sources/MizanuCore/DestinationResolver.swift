@@ -37,9 +37,21 @@ public protocol DestinationResolving: Sendable {
         since: Date,
         now: Date
     ) -> ResolvedWriteContext
+
+    func recentRemovalPaths(
+        volumeMountPoint: String,
+        since: Date
+    ) -> [String]
 }
 
 public extension DestinationResolving {
+    func recentRemovalPaths(
+        volumeMountPoint: String,
+        since: Date
+    ) -> [String] {
+        []
+    }
+
     func resolveDeletion(
         volumeMountPoint: String,
         since: Date,
@@ -178,21 +190,26 @@ public struct LiveDestinationResolver: DestinationResolving, Sendable {
         )
     }
 
+    public func recentRemovalPaths(
+        volumeMountPoint: String,
+        since: Date
+    ) -> [String] {
+        let removals = fsEvents?.recentDeletions(since: since.addingTimeInterval(-2.0)) ?? []
+        return removals.map { ByteFormatting.normalizeDataVolumePath($0.path) }.filter { path in
+            if volumeMountPoint == "/" {
+                return !path.hasPrefix("/Volumes/")
+            }
+            return path == volumeMountPoint || path.hasPrefix(volumeMountPoint + "/")
+        }
+    }
+
     public func resolveDeletion(
         volumeMountPoint: String,
         since: Date,
         now: Date
     ) -> ResolvedWriteContext {
         let volName = volumeMonitor.volumeName(forPath: volumeMountPoint)
-        let removals = fsEvents?.recentDeletions(since: since.addingTimeInterval(-2.0)) ?? []
-
-        // Filter removals belonging to this volume.
-        let matchingPaths: [String] = removals.map(\.path).filter { path in
-            if volumeMountPoint == "/" {
-                return !path.hasPrefix("/Volumes/")
-            }
-            return path == volumeMountPoint || path.hasPrefix(volumeMountPoint + "/")
-        }
+        let matchingPaths = recentRemovalPaths(volumeMountPoint: volumeMountPoint, since: since)
 
         let destination: WriteDestination
         if matchingPaths.isEmpty {
@@ -204,40 +221,59 @@ public struct LiveDestinationResolver: DestinationResolving, Sendable {
                 fileCount: 0
             )
         } else {
-            let unique = Array(Set(matchingPaths))
-            if unique.count == 1 {
-                let p = unique[0]
+            // Sort deterministically and drop ancestor directory entries that are strict prefixes
+            // of child paths so `rm -rf ~/old-project` + `~/old-project/a.bin` resolves to `~/old-project`.
+            let uniqueSorted = Array(Set(matchingPaths)).sorted()
+            let leafPaths = Self.filterOutStrictAncestors(uniqueSorted)
+            let effectivePaths = leafPaths.isEmpty ? uniqueSorted : leafPaths
+
+            if effectivePaths.count == 1 {
+                let p = effectivePaths[0]
                 let dir = (p as NSString).deletingLastPathComponent
                 destination = WriteDestination(
                     primaryPath: dir,
                     directoryPath: dir,
                     displayPath: ByteFormatting.abbreviateHomePath(p),
                     volumeName: volName,
-                    fileCount: 1
+                    fileCount: uniqueSorted.count
                 )
-            } else if let commonDir = Self.commonParentDirectory(of: unique), !Self.isTooBroadDirectory(commonDir) {
+            } else if let commonDir = Self.commonParentDirectory(of: effectivePaths), !Self.isTooBroadDirectory(commonDir) {
                 destination = WriteDestination(
                     primaryPath: commonDir,
                     directoryPath: commonDir,
-                    displayPath: "\(ByteFormatting.abbreviateHomePath(commonDir)) (\(unique.count) items)",
+                    displayPath: "\(ByteFormatting.abbreviateHomePath(commonDir)) (\(effectivePaths.count) items)",
                     volumeName: volName,
-                    fileCount: unique.count,
-                    additionalPaths: Array(unique.prefix(10))
+                    fileCount: effectivePaths.count,
+                    additionalPaths: Array(effectivePaths.prefix(10))
                 )
             } else {
-                let firstDir = (unique[0] as NSString).deletingLastPathComponent
+                // Pick the most frequent non-broad parent directory deterministically.
+                var dirCounts: [String: Int] = [:]
+                for p in effectivePaths {
+                    let d = (p as NSString).deletingLastPathComponent
+                    dirCounts[d, default: 0] += 1
+                }
+                let bestDir = dirCounts
+                    .sorted { lhs, rhs in
+                        let lhsBroad = Self.isTooBroadDirectory(lhs.key)
+                        let rhsBroad = Self.isTooBroadDirectory(rhs.key)
+                        if lhsBroad != rhsBroad { return !lhsBroad }
+                        if lhs.value != rhs.value { return lhs.value > rhs.value }
+                        return lhs.key < rhs.key
+                    }
+                    .first?.key ?? (effectivePaths[0] as NSString).deletingLastPathComponent
                 destination = WriteDestination(
-                    primaryPath: firstDir,
-                    directoryPath: firstDir,
-                    displayPath: "\(ByteFormatting.abbreviateHomePath(firstDir)) (\(unique.count) items)",
+                    primaryPath: bestDir,
+                    directoryPath: bestDir,
+                    displayPath: "\(ByteFormatting.abbreviateHomePath(bestDir)) (\(effectivePaths.count) items)",
                     volumeName: volName,
-                    fileCount: unique.count,
-                    additionalPaths: Array(unique.prefix(10))
+                    fileCount: effectivePaths.count,
+                    additionalPaths: Array(effectivePaths.prefix(10))
                 )
             }
         }
 
-        let isTrash = matchingPaths.contains(where: { $0.contains("/.Trash/") || $0.hasSuffix("/.Trash") })
+        let isTrash = matchingPaths.contains(where: { Self.isTrashPath($0) })
         let originName = isTrash ? "Finder / Trash" : "Filesystem Cleanup"
         let origin = ProcessOrigin(
             key: ProcessKey(pid: -1, startTimeSec: UInt64(max(0, since.timeIntervalSince1970)), startAbsTime: 0),
@@ -247,6 +283,29 @@ public struct LiveDestinationResolver: DestinationResolving, Sendable {
         )
 
         return ResolvedWriteContext(origin: origin, destination: destination)
+    }
+
+    public static func isTrashPath(_ path: String) -> Bool {
+        path.contains("/.Trash/")
+            || path.hasSuffix("/.Trash")
+            || path.contains("/.Trashes/")
+            || path.hasSuffix("/.Trashes")
+    }
+
+    private static func filterOutStrictAncestors(_ sortedPaths: [String]) -> [String] {
+        guard sortedPaths.count > 1 else { return sortedPaths }
+        var result: [String] = []
+        result.reserveCapacity(sortedPaths.count)
+        for i in 0..<sortedPaths.count {
+            let candidate = sortedPaths[i]
+            let prefix = candidate.hasSuffix("/") ? candidate : candidate + "/"
+            // Because paths are lexicographically sorted, any descendant immediately follows.
+            if i + 1 < sortedPaths.count && sortedPaths[i + 1].hasPrefix(prefix) {
+                continue
+            }
+            result.append(candidate)
+        }
+        return result
     }
 
     public static func buildDestination(

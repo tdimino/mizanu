@@ -95,20 +95,65 @@ public struct VolumeSpaceMonitor: Sendable {
         }
     }
 
-    /// Lightweight 5-microsecond POSIX statfs snapshot of strictly free bytes per local mount point.
-    /// Used on the 1s polling tick to detect bulk deletions and space-reclaiming compactions.
+    /// Lightweight POSIX statfs snapshot of strictly free bytes per local APFS container / mount point.
+    /// - Deduplicates sibling APFS volumes sharing the same synthesized container (preventing duplicate deletion alerts).
+    /// - Adds `/System/Volumes/VM` swapfile/sleepimage bytes to root `"/"` so macOS swap/sleep churn is delta-invariant.
     public func quickFreeBytesByMountPoint() -> [String: UInt64] {
+        let entries = localMountEntriesFromGetFSStat()
         var result: [String: UInt64] = [:]
-        var mounts = localMountPointURLsFromGetFSStat().map(\.path)
-        if !mounts.contains("/") {
-            mounts.insert("/", at: 0)
+        var seenAPFSContainers = Set<String>()
+
+        // Evaluate root "/" first so it always claims its APFS container over any sibling volume.
+        let ordered = entries.sorted { lhs, rhs in
+            if lhs.mountPoint == "/" { return true }
+            if rhs.mountPoint == "/" { return false }
+            return lhs.mountPoint < rhs.mountPoint
         }
-        for mount in mounts {
-            if let info = statfsInfo(for: mount) {
-                result[mount] = info.freeBytes
+
+        for entry in ordered {
+            if let container = entry.apfsContainer {
+                if seenAPFSContainers.contains(container) {
+                    continue
+                }
+                seenAPFSContainers.insert(container)
+            }
+            if let info = statfsInfo(for: entry.mountPoint) {
+                var adjustedFree = info.freeBytes
+                if entry.mountPoint == "/" {
+                    adjustedFree &+= vmSwapAndSleepBytes()
+                }
+                result[entry.mountPoint] = adjustedFree
             }
         }
+
+        if result["/"] == nil, let rootInfo = statfsInfo(for: "/") {
+            result["/"] = rootInfo.freeBytes &+ vmSwapAndSleepBytes()
+        }
         return result
+    }
+
+    /// Returns total bytes currently occupied by macOS swapfiles and sleepimage in `/System/Volumes/VM`.
+    /// Adding this to root's free bytes makes free-space deltas invariant to VM swap/sleepimage growth and release.
+    private func vmSwapAndSleepBytes() -> UInt64 {
+        let vmPath = "/System/Volumes/VM"
+        guard let dir = opendir(vmPath) else { return 0 }
+        defer { closedir(dir) }
+
+        var total: UInt64 = 0
+        while let entryPtr = readdir(dir) {
+            var nameTuple = entryPtr.pointee.d_name
+            let name = withUnsafeBytes(of: &nameTuple) { raw -> String in
+                let len = raw.firstIndex(of: 0) ?? raw.count
+                return String(decoding: raw.prefix(len), as: UTF8.self)
+            }
+            if name.hasPrefix("swapfile") || name == "sleepimage" {
+                var st = Darwin.stat()
+                if lstat("\(vmPath)/\(name)", &st) == 0 {
+                    total &+= UInt64(max(0, st.st_size))
+                }
+            }
+        }
+        return total
     }
 
     public func volumeName(forPath path: String) -> String {
@@ -136,7 +181,16 @@ public struct VolumeSpaceMonitor: Sendable {
         )
     }
 
+    private struct KernelMountEntry {
+        let mountPoint: String
+        let apfsContainer: String?
+    }
+
     private func localMountPointURLsFromGetFSStat() -> [URL] {
+        localMountEntriesFromGetFSStat().map { URL(fileURLWithPath: $0.mountPoint) }
+    }
+
+    private func localMountEntriesFromGetFSStat() -> [KernelMountEntry] {
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return [] }
         var stats = Array<Darwin.statfs>(repeating: Darwin.statfs(), count: Int(count) + 4)
@@ -147,7 +201,7 @@ public struct VolumeSpaceMonitor: Sendable {
 
         let limit = min(Int(actual), stats.count)
         let mntLocalMask = UInt32(bitPattern: MNT_LOCAL)
-        var urls: [URL] = []
+        var entries: [KernelMountEntry] = []
         for i in 0..<limit {
             let st = stats[i]
             // Use unsigned bitmask so bit 31 (MNT_STRICTATIME = 0x80000000) never traps on Int32 conversion.
@@ -157,10 +211,31 @@ public struct VolumeSpaceMonitor: Sendable {
                 let len = raw.firstIndex(of: 0) ?? raw.count
                 return String(decoding: raw.prefix(len), as: UTF8.self)
             }
-            if mountPath == "/" || mountPath.hasPrefix("/Volumes/") {
-                urls.append(URL(fileURLWithPath: mountPath))
+            guard mountPath == "/" || mountPath.hasPrefix("/Volumes/") else { continue }
+
+            var fsTypeTuple = st.f_fstypename
+            let fsType = withUnsafeBytes(of: &fsTypeTuple) { raw -> String in
+                let len = raw.firstIndex(of: 0) ?? raw.count
+                return String(decoding: raw.prefix(len), as: UTF8.self)
             }
+            var mntFromTuple = st.f_mntfromname
+            let mntFrom = withUnsafeBytes(of: &mntFromTuple) { raw -> String in
+                let len = raw.firstIndex(of: 0) ?? raw.count
+                return String(decoding: raw.prefix(len), as: UTF8.self)
+            }
+
+            let container: String? = (fsType == "apfs") ? Self.apfsContainerPrefix(fromDevice: mntFrom) : nil
+            entries.append(KernelMountEntry(mountPoint: mountPath, apfsContainer: container))
         }
-        return urls
+        return entries
+    }
+
+    /// Extracts `/dev/diskN` from an APFS volume device like `/dev/disk3s5` or `/dev/disk3s1s1`.
+    public static func apfsContainerPrefix(fromDevice device: String) -> String? {
+        guard device.hasPrefix("/dev/disk") else { return nil }
+        let suffix = device.dropFirst("/dev/disk".count)
+        let digits = suffix.prefix { $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        return "/dev/disk\(digits)"
     }
 }

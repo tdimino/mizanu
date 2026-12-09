@@ -18,11 +18,20 @@ final class PreferencesStore {
     }
 
     func load() -> MizanuSettings {
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(MizanuSettings.self, from: data) else {
-            return MizanuSettings()
+        if let data = defaults.data(forKey: key),
+           let decoded = try? JSONDecoder().decode(MizanuSettings.self, from: data)
+        {
+            return decoded
         }
-        return decoded
+        // One-time migration from legacy DiskGuard settings if present.
+        if let legacyDefaults = UserDefaults(suiteName: "com.tomdimino.diskguard"),
+           let legacyData = legacyDefaults.data(forKey: "com.diskguard.settings.v1"),
+           let decoded = try? JSONDecoder().decode(MizanuSettings.self, from: legacyData)
+        {
+            save(decoded)
+            return decoded
+        }
+        return MizanuSettings()
     }
 
     func save(_ settings: MizanuSettings) {

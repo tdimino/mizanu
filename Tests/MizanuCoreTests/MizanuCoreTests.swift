@@ -657,5 +657,216 @@ struct MizanuCoreTests {
         let ctx = resolver.resolveDeletion(volumeMountPoint: "/", since: now.addingTimeInterval(-2), now: now)
         #expect(ctx.origin.name == "Finder / Trash")
         #expect(ctx.destination.displayPath.contains(".Trash/huge-video.mov"))
+
+        // External volume /.Trashes/<uid>/ also attributes Finder / Trash.
+        let extEvents = FSEventsTracker()
+        extEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Volumes/Archive/.Trashes/501/old.mov", timestamp: now))
+        let extResolver = LiveDestinationResolver(fsEvents: extEvents)
+        let extCtx = extResolver.resolveDeletion(volumeMountPoint: "/Volumes/Archive", since: now.addingTimeInterval(-2), now: now)
+        #expect(extCtx.origin.name == "Finder / Trash")
+    }
+
+    @Test("Background 64KB writers do NOT hijack unrelated bulk deletions on /")
+    func smallBackgroundWritersDoNotHijackDeletions() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let fsEvents = FSEventsTracker()
+        let resolver = LiveDestinationResolver(fsEvents: fsEvents)
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
+            resolver: resolver,
+            trackerStartDate: start
+        )
+
+        let bg1 = ProcessKey(pid: 1111, startTimeSec: 1_699_999_000, startAbsTime: 1111)
+        let bg2 = ProcessKey(pid: 1112, startTimeSec: 1_699_999_000, startAbsTime: 1112)
+        #expect(tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: bg1, logicalWrites: 0, physicalWrites: 0, name: "bgd1", executablePath: "/usr/bin/bgd1", parentPid: 1),
+                ProcessWriteSample(key: bg2, logicalWrites: 0, physicalWrites: 0, name: "bgd2", executablePath: "/usr/bin/bgd2", parentPid: 1)
+            ],
+            volumeFreeBytes: ["/": 100_000_000_000],
+            at: start
+        ).isEmpty)
+
+        // Two background processes each write 100 KB while an unrelated 200 MB deletion happens on /.
+        let t1 = start.addingTimeInterval(1)
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Users/tom/Downloads/old.iso", timestamp: t1))
+        let events = tracker.ingest(
+            samples: [
+                ProcessWriteSample(key: bg1, logicalWrites: 100_000, physicalWrites: 100_000, name: "bgd1", executablePath: "/usr/bin/bgd1", parentPid: 1),
+                ProcessWriteSample(key: bg2, logicalWrites: 100_000, physicalWrites: 100_000, name: "bgd2", executablePath: "/usr/bin/bgd2", parentPid: 1)
+            ],
+            volumeFreeBytes: ["/": 100_200_000_000],
+            at: t1
+        )
+
+        // Exactly ONE pure deletion alert must fire (neither background writer may hijack it).
+        #expect(events.count == 1)
+        guard case .started(let alert) = events[0] else {
+            Issue.record("Expected single pure deletion alert, got \(events)")
+            return
+        }
+        #expect(alert.kind == .deletion)
+        #expect(alert.origin.key.pid == -1)
+        #expect(alert.bytesFreed == 200_000_000)
+    }
+
+    @Test("Concurrent active download + unrelated rm -rf stays .write and emits separate .deletion")
+    func concurrentWriteAndUnrelatedDeletionStaySeparate() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        struct DisjointResolver: DestinationResolving {
+            func resolve(
+                sample: ProcessWriteSample,
+                observedWritePaths: Set<String>,
+                observedFileSizes: [String: UInt64],
+                previousOrigin: ProcessOrigin?,
+                sessionStart: Date,
+                now: Date
+            ) -> ResolvedWriteContext {
+                ResolvedWriteContext(
+                    origin: ProcessOrigin(key: sample.key, name: "Google Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                    destination: WriteDestination(
+                        primaryPath: "/Users/tom/Downloads/movie.mp4",
+                        directoryPath: "/Users/tom/Downloads",
+                        displayPath: "~/Downloads/movie.mp4",
+                        volumeName: "Macintosh HD"
+                    ),
+                    confirmedWritePaths: ["/Users/tom/Downloads/movie.mp4"]
+                )
+            }
+            func recentRemovalPaths(volumeMountPoint: String, since: Date) -> [String] {
+                ["/Users/tom/Projects/old-archive/data.bin"]
+            }
+            func resolveDeletion(volumeMountPoint: String, since: Date, now: Date) -> ResolvedWriteContext {
+                ResolvedWriteContext(
+                    origin: ProcessOrigin(key: ProcessKey(pid: -1, startTimeSec: 0), name: "Filesystem Cleanup", executablePath: ""),
+                    destination: WriteDestination(
+                        primaryPath: "/Users/tom/Projects/old-archive",
+                        directoryPath: "/Users/tom/Projects/old-archive",
+                        displayPath: "~/Projects/old-archive/data.bin",
+                        volumeName: "Macintosh HD",
+                        fileCount: 1
+                    )
+                )
+            }
+        }
+
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
+            resolver: DisjointResolver(),
+            trackerStartDate: start
+        )
+        let chromeKey = ProcessKey(pid: 2222, startTimeSec: 1_699_999_000, startAbsTime: 2222)
+        #expect(tracker.ingest(
+            samples: [ProcessWriteSample(key: chromeKey, logicalWrites: 0, physicalWrites: 0, name: "Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", parentPid: 1)],
+            volumeFreeBytes: ["/": 100_000_000_000],
+            at: start
+        ).isEmpty)
+
+        // Chrome writes 120 MB to ~/Downloads while an unrelated rm -rf frees 150 MB in ~/Projects/old-archive.
+        let events = tracker.ingest(
+            samples: [ProcessWriteSample(key: chromeKey, logicalWrites: 120_000_000, physicalWrites: 120_000_000, name: "Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", parentPid: 1)],
+            volumeFreeBytes: ["/": 100_150_000_000],
+            at: start.addingTimeInterval(1)
+        )
+
+        #expect(events.count == 2)
+        let startedAlerts: [WriteAlert] = events.compactMap {
+            if case .started(let a) = $0 { return a }
+            return nil
+        }
+        let chromeAlert = startedAlerts.first(where: { $0.sessionKey == chromeKey })
+        let delAlert = startedAlerts.first(where: { $0.sessionKey.pid == -1 })
+        #expect(chromeAlert?.kind == .write)
+        #expect(delAlert?.kind == .deletion)
+        #expect(delAlert?.bytesFreed == 150_000_000)
+    }
+
+    @Test("Free-space oscillation (+20MB/-20MB temp churn) does NOT trigger a 100MB deletion alert")
+    func freeSpaceOscillationDoesNotTriggerDeletion() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
+            resolver: LiveDestinationResolver(),
+            trackerStartDate: start
+        )
+        #expect(tracker.ingest(samples: [], volumeFreeBytes: ["/": 100_000_000_000], at: start).isEmpty)
+
+        // Oscillate +20 MB / -20 MB six times (120 MB sum of positive ticks, 0 net bytes freed).
+        for step in 1...12 {
+            let free: UInt64 = (step % 2 == 1) ? 100_020_000_000 : 100_000_000_000
+            let evs = tracker.ingest(samples: [], volumeFreeBytes: ["/": free], at: start.addingTimeInterval(Double(step)))
+            #expect(evs.isEmpty)
+        }
+        #expect(tracker.activeAlerts.isEmpty)
+    }
+
+    @Test("Volume unmount/remount and post-sleep gaps do NOT fire spurious deletion alerts")
+    func unmountRemountAndSleepGapDoNotAlert() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let tracker = WriteSessionTracker(
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
+            resolver: LiveDestinationResolver(),
+            trackerStartDate: start
+        )
+        #expect(tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 100_000_000_000, "/Volumes/USB": 10_000_000_000],
+            at: start
+        ).isEmpty)
+
+        // USB unmounts at t+1, then a different larger USB mounts at t+2 with 500 GB free.
+        #expect(tracker.ingest(samples: [], volumeFreeBytes: ["/": 100_000_000_000], at: start.addingTimeInterval(1)).isEmpty)
+        #expect(tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 100_000_000_000, "/Volumes/USB": 500_000_000_000],
+            at: start.addingTimeInterval(2)
+        ).isEmpty)
+
+        // System sleeps for 120 seconds (>15s gap) while macOS frees 4 GB of sleepimage/snapshots.
+        #expect(tracker.ingest(
+            samples: [],
+            volumeFreeBytes: ["/": 104_000_000_000, "/Volumes/USB": 500_000_000_000],
+            at: start.addingTimeInterval(122)
+        ).isEmpty)
+    }
+
+    @Test("Deleted folder + child files resolve to the deleted folder rather than collapsing to home ~")
+    func deletedFolderAndChildrenResolveCleanly() {
+        let now = Date(timeIntervalSince1970: 1_700_000_010)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let fsEvents = FSEventsTracker()
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "\(home)/old-project", timestamp: now))
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "\(home)/old-project/a.bin", timestamp: now))
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "\(home)/old-project/b.bin", timestamp: now))
+
+        let resolver = LiveDestinationResolver(fsEvents: fsEvents)
+        let ctx = resolver.resolveDeletion(volumeMountPoint: "/", since: now.addingTimeInterval(-2), now: now)
+        #expect(ctx.destination.directoryPath == "\(home)/old-project")
+        #expect(ctx.destination.directoryPath != home)
+        #expect(ctx.destination.displayPath.contains("old-project (2 items)"))
+    }
+
+    @Test("WriteAlert.primaryBytes, APFS container prefix, and Mizanu self-protection")
+    func primaryBytesAPFSContainerAndSelfProtection() {
+        let compaction = WriteAlert(
+            sessionKey: ProcessKey(pid: 100, startTimeSec: 1),
+            kind: .deletion,
+            origin: ProcessOrigin(key: ProcessKey(pid: 100, startTimeSec: 1), name: "sqlite3", executablePath: "/usr/bin/sqlite3"),
+            destination: .unknown,
+            bytesWritten: 200_000_000,
+            bytesFreed: 60_000_000,
+            bytesPerSecond: 0,
+            startedAt: Date(),
+            lastUpdatedAt: Date(),
+            state: .completed
+        )
+        #expect(compaction.primaryBytes == 60_000_000)
+
+        #expect(VolumeSpaceMonitor.apfsContainerPrefix(fromDevice: "/dev/disk3s5") == "/dev/disk3")
+        #expect(VolumeSpaceMonitor.apfsContainerPrefix(fromDevice: "/dev/disk3s1s1") == "/dev/disk3")
+        #expect(VolumeSpaceMonitor.apfsContainerPrefix(fromDevice: "devfs") == nil)
+
+        #expect(LibProcInspector().isProtectedProcess(name: "Mizanu", executablePath: "/Applications/Mizanu.app/Contents/MacOS/Mizanu"))
     }
 }

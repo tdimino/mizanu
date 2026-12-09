@@ -223,7 +223,7 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
 
     /// Primary byte magnitude displayed for this alert (freed bytes for deletions, written bytes for writes).
     public var primaryBytes: UInt64 {
-        kind == .deletion ? max(bytesFreed, bytesWritten) : bytesWritten
+        kind == .deletion ? bytesFreed : bytesWritten
     }
 }
 
@@ -292,12 +292,12 @@ public struct MizanuSettings: Sendable, Equatable, Codable {
     public func isIgnored(path: String) -> Bool {
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { return false }
-        let standardizedPath = (trimmedPath as NSString).standardizingPath.lowercased()
+        let standardizedPath = ByteFormatting.normalizeDataVolumePath(trimmedPath).lowercased()
         return ignoredPathPrefixes.contains { prefix in
             let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPrefix.isEmpty else { return false }
             let expanded = (trimmedPrefix as NSString).expandingTildeInPath
-            let standardizedPrefix = (expanded as NSString).standardizingPath.lowercased()
+            let standardizedPrefix = ByteFormatting.normalizeDataVolumePath(expanded).lowercased()
             guard !standardizedPrefix.isEmpty else { return false }
             if standardizedPrefix == "/" {
                 return standardizedPath.hasPrefix("/")
@@ -341,14 +341,27 @@ public enum ByteFormatting {
         return "\(formatBytes(bytes))/s"
     }
 
+    public static func normalizeDataVolumePath(_ path: String) -> String {
+        let std = (path as NSString).standardizingPath
+        let dataPrefix = "/System/Volumes/Data"
+        if std == dataPrefix {
+            return "/"
+        }
+        if std.hasPrefix(dataPrefix + "/") {
+            return String(std.dropFirst(dataPrefix.count))
+        }
+        return std
+    }
+
     public static func abbreviateHomePath(_ path: String) -> String {
+        let normalized = normalizeDataVolumePath(path)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if path == home {
+        if normalized == home {
             return "~"
         }
-        if path.hasPrefix(home + "/") {
-            return "~" + String(path.dropFirst(home.count))
+        if normalized.hasPrefix(home + "/") {
+            return "~" + String(normalized.dropFirst(home.count))
         }
-        return path
+        return normalized
     }
 }

@@ -115,25 +115,34 @@ public final class FSEventsTracker: @unchecked Sendable {
                     | kFSEventStreamEventFlagItemRenamed
             )
             let createdBit = UInt32(kFSEventStreamEventFlagItemCreated)
-            let renamedBit = UInt32(kFSEventStreamEventFlagItemRenamed)
             let dirBit = UInt32(kFSEventStreamEventFlagItemIsDir)
             let removedBit = UInt32(kFSEventStreamEventFlagItemRemoved)
 
             for i in 0..<count {
                 let flag = eventFlags[i]
                 let path = swiftPaths[i]
-                if (flag & removedBit) != 0 {
-                    removedPaths.append(path)
-                    continue
-                }
-                if (flag & renamedBit) != 0 && path.contains("/.Trash/") {
+                let hasRemoved = (flag & removedBit) != 0
+                let hasInteresting = (flag & interestingMask) != 0
+
+                if hasRemoved {
+                    if hasInteresting {
+                        // Coalesced ItemRemoved | ItemCreated (atomic save / replace):
+                        // if the file still exists on disk, treat as modified/created instead of removed.
+                        var st = Darwin.stat()
+                        if lstat(path, &st) == 0 {
+                            if (flag & dirBit) == 0 {
+                                candidates.append((path, (flag & createdBit) != 0))
+                            }
+                            continue
+                        }
+                    }
                     removedPaths.append(path)
                     continue
                 }
                 if (flag & dirBit) != 0 {
                     continue
                 }
-                if (flag & interestingMask) != 0 {
+                if hasInteresting {
                     candidates.append((path, (flag & createdBit) != 0))
                 }
             }
@@ -328,6 +337,16 @@ public final class FSEventsTracker: @unchecked Sendable {
         }
     }
 
+    /// Restarts the FSEvents stream to pick up newly mounted external volumes.
+    public func refreshWatchPaths() {
+        lock.lock()
+        let wasRunning = (stream != nil)
+        lock.unlock()
+        guard wasRunning else { return }
+        stop()
+        start()
+    }
+
     public static func defaultWatchPaths() -> [String] {
         var paths: [String] = []
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -335,12 +354,24 @@ public final class FSEventsTracker: @unchecked Sendable {
             paths.append(home)
         }
         let tempDir = (NSTemporaryDirectory() as NSString).standardizingPath
-        for extra in ["/Volumes", "/private/tmp", "/Applications", tempDir] {
+        for extra in ["/Volumes", "/private/tmp", "/Applications", "/Users/Shared", tempDir] {
             if !extra.isEmpty,
                !paths.contains(extra),
                FileManager.default.fileExists(atPath: extra)
             {
                 paths.append(extra)
+            }
+        }
+        // Explicitly watch each mounted external volume under /Volumes so newly mounted drives deliver events.
+        if let volumeEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
+            for entry in volumeEntries {
+                let full = "/Volumes/\(entry)"
+                var st = Darwin.stat()
+                // Skip symlinks (e.g. "/Volumes/Macintosh HD" -> "/").
+                guard lstat(full, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+                if !paths.contains(full) {
+                    paths.append(full)
+                }
             }
         }
         return paths

@@ -99,7 +99,7 @@ struct MenuBarPopoverView: View {
             .background(Capsule().fill(Color.primary.opacity(0.08)))
         }
         .buttonStyle(.plain)
-        .help("Toggle write monitoring")
+        .help("Toggle disk activity monitoring")
     }
 
     private var headerAccentColor: Color {
@@ -300,7 +300,7 @@ private struct VolumeRowView: View {
                     if volume.purgeableBytes > 100_000_000 {
                         Text("· Purgeable: \(ByteFormatting.formatBytes(volume.purgeableBytes))")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(.teal)
                     }
 
                     Spacer()
@@ -426,7 +426,7 @@ private struct WriteHistoryRowView: View {
 
                 Spacer()
 
-                if alert.origin.key.pid > 0 && alert.state != .completed {
+                if alert.origin.key.pid > 1 && alert.state != .completed {
                     Button {
                         viewModel.togglePauseProcess(for: alert)
                     } label: {
@@ -440,7 +440,10 @@ private struct WriteHistoryRowView: View {
 
                 if !alert.destination.primaryPath.isEmpty {
                     Button {
-                        viewModel.revealInFinder(path: alert.destination.primaryPath)
+                        let targetPath = isDeletion && !alert.destination.directoryPath.isEmpty
+                            ? alert.destination.directoryPath
+                            : alert.destination.primaryPath
+                        viewModel.revealInFinder(path: targetPath, preferOpenDirectory: isDeletion)
                     } label: {
                         Image(systemName: "folder")
                             .font(.system(size: 10))
@@ -448,6 +451,12 @@ private struct WriteHistoryRowView: View {
                     .buttonStyle(.plain)
                     .help(isDeletion ? "Open parent folder in Finder" : "Reveal destination in Finder")
                 }
+            }
+
+            if let errorMsg = viewModel.actionError(for: alert.id) {
+                Text(errorMsg)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
             }
         }
         .padding(8)
@@ -463,7 +472,18 @@ private struct WriteHistoryRowView: View {
 
     @ViewBuilder
     private var rowBadge: some View {
-        if isDeletion {
+        if alert.state == .paused {
+            HStack(spacing: 2) {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 7, weight: .bold))
+                Text("PAUSED")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.orange.opacity(0.20)))
+            .foregroundStyle(.orange)
+        } else if isDeletion {
             let label = alert.state == .active ? "DELETING" : "FREED"
             HStack(spacing: 2) {
                 Image(systemName: alert.state == .active ? "trash.fill" : "sparkles")
@@ -482,13 +502,6 @@ private struct WriteHistoryRowView: View {
                 .padding(.vertical, 1)
                 .background(Capsule().fill(Color.orange.opacity(0.20)))
                 .foregroundStyle(.orange)
-        } else if alert.state == .paused {
-            Text("PAUSED")
-                .font(.system(size: 8, weight: .bold))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(Capsule().fill(Color.yellow.opacity(0.20)))
-                .foregroundStyle(.yellow)
         } else {
             Text("WRITTEN")
                 .font(.system(size: 8, weight: .bold))
@@ -500,6 +513,9 @@ private struct WriteHistoryRowView: View {
     }
 
     private var rowBackgroundColor: Color {
+        if alert.state == .paused {
+            return Color.orange.opacity(0.10)
+        }
         if isDeletion {
             return alert.state == .active ? Color.teal.opacity(0.12) : Color.teal.opacity(0.06)
         }

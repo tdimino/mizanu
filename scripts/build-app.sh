@@ -10,7 +10,6 @@ CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 MODULE_CACHE="${ROOT_DIR}/.build/module-cache"
-ICONSET_DIR="${ROOT_DIR}/.build/AppIcon.iconset"
 SIGN_IDENTITY="${MIZANU_SIGN_IDENTITY:--}"
 
 mkdir -p "${MODULE_CACHE}"
@@ -33,7 +32,7 @@ if [[ ! -x "${BIN_PATH}" ]]; then
 fi
 
 echo "Assembling ${APP_BUNDLE}..."
-rm -rf "${APP_BUNDLE}" "${ICONSET_DIR}"
+rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
@@ -78,11 +77,11 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>Mizanu inspects download metadata (WhereFroms) to identify the origin of large (>100 MB) writes.</string>
+    <string>Mizanu inspects download metadata (WhereFroms) and file sizes to identify the origin and destination of large writes and deletions.</string>
     <key>NSDesktopFolderUsageDescription</key>
-    <string>Mizanu inspects file sizes on Desktop to identify the destination of large (>100 MB) writes.</string>
+    <string>Mizanu inspects file sizes on Desktop to identify the destination of large writes and deletions.</string>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>Mizanu inspects file sizes in Documents to identify the destination of large (>100 MB) writes.</string>
+    <string>Mizanu inspects file sizes in Documents to identify the destination of large writes and deletions.</string>
     <key>NSSupportsAutomaticTermination</key>
     <false/>
     <key>NSSupportsSuddenTermination</key>

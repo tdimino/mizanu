@@ -13,6 +13,7 @@ final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private var settingsWindow: NSWindow?
     private var hudController: WriteAlertPanelController?
     private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var instanceLockFD: Int32 = -1
     private let viewModel = MizanuViewModel()
 
@@ -230,12 +231,25 @@ final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegat
                 self?.closePopover()
             }
         }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let popover = self.popover, popover.isShown else { return event }
+            let popWindow = popover.contentViewController?.view.window
+            let statusWindow = self.statusItem?.button?.window
+            if event.window != popWindow && event.window != statusWindow {
+                self.closePopover()
+            }
+            return event
+        }
     }
 
     private func removeOutsideClickMonitor() {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
+        }
+        if let local = localClickMonitor {
+            NSEvent.removeMonitor(local)
+            localClickMonitor = nil
         }
     }
 

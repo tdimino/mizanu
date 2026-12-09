@@ -80,6 +80,12 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
         }
     }
 
+    func refreshWatchPathsForMountChange() {
+        queue.async { [weak self] in
+            self?.fsEventsTracker.refreshWatchPaths()
+        }
+    }
+
     func stopAndResumeAllPausedSync() {
         queue.sync {
             timer?.cancel()
@@ -223,7 +229,9 @@ final class MizanuViewModel: NSObject {
     private(set) var lastEjectError: String?
 
     private var alertActionErrors: [UUID: String] = [:]
-    private var simulatedActiveAlerts: [WriteAlert] = []
+    @ObservationIgnored private var simulatedActiveAlerts: [WriteAlert] = []
+    @ObservationIgnored private var lastEngineActiveAlerts: [WriteAlert] = []
+    @ObservationIgnored private var dismissedAlertIDs: Set<UUID> = []
 
     var settings: MizanuSettings {
         didSet {
@@ -233,18 +241,25 @@ final class MizanuViewModel: NSObject {
         }
     }
 
-    var onStatusBarRefresh: (() -> Void)?
-    var onHUDAlertsChanged: (([WriteAlert]) -> Void)?
+    @ObservationIgnored var onStatusBarRefresh: (() -> Void)?
+    @ObservationIgnored var onHUDAlertsChanged: (([WriteAlert]) -> Void)?
 
-    private let preferencesStore = PreferencesStore()
-    private let volumeMonitor = VolumeSpaceMonitor()
-    private let inspector = LibProcInspector()
-    private let engine: BackgroundWriteEngine
+    @ObservationIgnored private let preferencesStore = PreferencesStore()
+    @ObservationIgnored private let volumeMonitor = VolumeSpaceMonitor()
+    @ObservationIgnored private let inspector = LibProcInspector()
+    @ObservationIgnored private let engine: BackgroundWriteEngine
 
-    private var dismissTasks: [UUID: Task<Void, Never>] = [:]
-    private var hoveredAlertIDs: Set<UUID> = []
-    private var iconCache: [String: NSImage] = [:]
-    private var mountObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var dismissTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var hoveredAlertIDs: Set<UUID> = []
+    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+    @ObservationIgnored private var mountObservers: [NSObjectProtocol] = []
+
+    private static let deletionFallbackIcon: NSImage = {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+            .applying(.init(paletteColors: [.systemTeal]))
+        return NSImage(systemSymbolName: "trash.circle.fill", accessibilityDescription: "Deletion")?
+            .withSymbolConfiguration(cfg) ?? NSImage()
+    }()
 
     override init() {
         let loaded = preferencesStore.load()
@@ -295,9 +310,10 @@ final class MizanuViewModel: NSObject {
         setupMountObservers()
 
         if settings.popupMode == .macOSNotification || settings.popupMode == .both {
-            requestNotificationPermissionIfNeeded()
+            requestAndRefreshNotificationAuthorization()
+        } else {
+            refreshNotificationAuthorizationStatus()
         }
-        refreshNotificationAuthorizationStatus()
 
         engine.start(
             onTick: { [weak self] output in
@@ -346,16 +362,34 @@ final class MizanuViewModel: NSObject {
         settings.monitoringEnabled.toggle()
     }
 
-    func revealInFinder(path: String) {
+    func revealInFinder(path: String, preferOpenDirectory: Bool = false) {
         guard !path.isEmpty else { return }
-        let url = URL(fileURLWithPath: path)
-        if FileManager.default.fileExists(atPath: path) {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        } else {
-            let parent = url.deletingLastPathComponent()
-            if FileManager.default.fileExists(atPath: parent.path) {
-                NSWorkspace.shared.open(parent)
+        let normalized = ByteFormatting.normalizeDataVolumePath(path)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+
+        if fm.fileExists(atPath: normalized, isDirectory: &isDir) {
+            let url = URL(fileURLWithPath: normalized)
+            if isDir.boolValue {
+                NSWorkspace.shared.open(url)
+            } else if preferOpenDirectory {
+                NSWorkspace.shared.open(url.deletingLastPathComponent())
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
             }
+            return
+        }
+
+        // Walk up ancestors until we find the nearest existing directory (for deleted nested trees).
+        var current = URL(fileURLWithPath: normalized).deletingLastPathComponent()
+        for _ in 0..<16 {
+            if fm.fileExists(atPath: current.path, isDirectory: &isDir), isDir.boolValue {
+                NSWorkspace.shared.open(current)
+                return
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
         }
     }
 
@@ -407,7 +441,9 @@ final class MizanuViewModel: NSObject {
     }
 
     func muteProcess(_ origin: ProcessOrigin) {
-        guard origin.key.pid > 0 else { return }
+        // Allow muting real processes (pid > 0) and synthetic deletion origins (pid == -1),
+        // blocking only simulated previews (pid == 0).
+        guard origin.key.pid != 0 else { return }
         let name = origin.name
         guard !name.isEmpty else { return }
         if !settings.mutedProcessNames.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
@@ -417,6 +453,7 @@ final class MizanuViewModel: NSObject {
             .filter { $0.origin.name.caseInsensitiveCompare(name) == .orderedSame }
             .map(\.id)
         for id in idsToRemove {
+            dismissedAlertIDs.insert(id)
             removeHUDAlert(id: id)
         }
         onHUDAlertsChanged?(visibleHUDAlerts)
@@ -424,31 +461,48 @@ final class MizanuViewModel: NSObject {
 
     func ignoreFolder(_ destination: WriteDestination) {
         let folder = destination.directoryPath.isEmpty ? destination.primaryPath : destination.directoryPath
-        guard !folder.isEmpty else { return }
+        guard !folder.isEmpty, !LiveDestinationResolver.isTooBroadDirectory(folder) else { return }
         let display = ByteFormatting.abbreviateHomePath(folder)
-        if !settings.ignoredPathPrefixes.contains(display) {
+        let normalizedNew = ByteFormatting.normalizeDataVolumePath((display as NSString).expandingTildeInPath).lowercased()
+        let alreadyPresent = settings.ignoredPathPrefixes.contains { existing in
+            let expanded = (existing.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            return ByteFormatting.normalizeDataVolumePath(expanded).lowercased() == normalizedNew
+        }
+        if !alreadyPresent {
             settings.ignoredPathPrefixes.append(display)
         }
         let idsToRemove = visibleHUDAlerts
             .filter { settings.isIgnored(path: $0.destination.primaryPath) || settings.isIgnored(path: $0.destination.directoryPath) }
             .map(\.id)
         for id in idsToRemove {
+            dismissedAlertIDs.insert(id)
             removeHUDAlert(id: id)
         }
         onHUDAlertsChanged?(visibleHUDAlerts)
     }
 
     func dismissHUDAlert(id: UUID) {
+        dismissedAlertIDs.insert(id)
+        if dismissedAlertIDs.count > 256 {
+            dismissedAlertIDs.removeAll(keepingCapacity: true)
+            dismissedAlertIDs.insert(id)
+        }
         removeHUDAlert(id: id)
         simulatedActiveAlerts.removeAll { $0.id == id }
-        alertActionErrors.removeValue(forKey: id)
+        activeAlerts = lastEngineActiveAlerts + simulatedActiveAlerts
         onHUDAlertsChanged?(visibleHUDAlerts)
+        onStatusBarRefresh?()
 
         engine.dismissAlert(id: id) { [weak self] output in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastEngineActiveAlerts = output.activeAlerts
                 self.activeAlerts = output.activeAlerts + self.simulatedActiveAlerts
                 self.recentHistory = output.recentHistory
+                if self.visibleHUDAlerts.contains(where: { $0.id == id }) {
+                    self.removeHUDAlert(id: id)
+                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                }
                 self.onStatusBarRefresh?()
             }
         }
@@ -510,6 +564,10 @@ final class MizanuViewModel: NSObject {
         let showHUD = (settings.popupMode == .floatingHUD || settings.popupMode == .both)
         let showNotif = (settings.popupMode == .macOSNotification || settings.popupMode == .both)
 
+        simulatedActiveAlerts.insert(alert, at: 0)
+        activeAlerts = lastEngineActiveAlerts + simulatedActiveAlerts
+        onStatusBarRefresh?()
+
         if showHUD {
             upsertHUDAlert(alert)
             onHUDAlertsChanged?(visibleHUDAlerts)
@@ -518,24 +576,33 @@ final class MizanuViewModel: NSObject {
             postNativeNotification(for: alert)
         }
 
-        guard showHUD else { return }
-
         // Animate a 3-second simulated write progression then settle to completed.
         Task { @MainActor [weak self] in
             for step in 1...3 {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.visibleHUDAlerts.contains(where: { $0.id == simID }) else { return }
+                guard let self, self.simulatedActiveAlerts.contains(where: { $0.id == simID }) else { return }
                 alert.bytesWritten += 64_200_000
                 alert.lastUpdatedAt = Date()
                 if step == 3 {
                     alert.state = .completed
                     alert.bytesPerSecond = 0
-                    self.upsertHUDAlert(alert)
-                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
-                    self.scheduleAutoDismiss(for: simID)
+                    self.simulatedActiveAlerts.removeAll { $0.id == simID }
+                    self.activeAlerts = self.lastEngineActiveAlerts + self.simulatedActiveAlerts
+                    if showHUD && self.visibleHUDAlerts.contains(where: { $0.id == simID }) {
+                        self.upsertHUDAlert(alert)
+                        self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                        self.scheduleAutoDismiss(for: simID)
+                    }
+                    self.onStatusBarRefresh?()
                 } else {
-                    self.upsertHUDAlert(alert)
-                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                    if let idx = self.simulatedActiveAlerts.firstIndex(where: { $0.id == simID }) {
+                        self.simulatedActiveAlerts[idx] = alert
+                    }
+                    self.activeAlerts = self.lastEngineActiveAlerts + self.simulatedActiveAlerts
+                    if showHUD && self.visibleHUDAlerts.contains(where: { $0.id == simID }) {
+                        self.upsertHUDAlert(alert)
+                        self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                    }
                 }
             }
         }
@@ -544,7 +611,7 @@ final class MizanuViewModel: NSObject {
     /// Fires a simulated large-deletion / space-freed preview respecting PopupPresentationMode.
     func triggerSimulatedDeletionAlert() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let sampleDir = "\(home)/.codex/packages/app-server-daemon/releases"
+        let sampleDir = "\(home)/.Trash"
         let simID = UUID()
         let key = ProcessKey(pid: 0, startTimeSec: UInt64(Date().timeIntervalSince1970), startAbsTime: 0)
         let origin = ProcessOrigin(
@@ -556,7 +623,7 @@ final class MizanuViewModel: NSObject {
         let dest = WriteDestination(
             primaryPath: sampleDir,
             directoryPath: sampleDir,
-            displayPath: "~/.codex/packages/app-server-daemon/releases (18 items)",
+            displayPath: "~/.Trash/old-builds (18 items)",
             volumeName: primaryVolume?.name ?? "Macintosh HD",
             fileCount: 18
         )
@@ -578,6 +645,10 @@ final class MizanuViewModel: NSObject {
         let showHUD = (settings.popupMode == .floatingHUD || settings.popupMode == .both)
         let showNotif = (settings.popupMode == .macOSNotification || settings.popupMode == .both)
 
+        simulatedActiveAlerts.insert(alert, at: 0)
+        activeAlerts = lastEngineActiveAlerts + simulatedActiveAlerts
+        onStatusBarRefresh?()
+
         if showHUD {
             upsertHUDAlert(alert)
             onHUDAlertsChanged?(visibleHUDAlerts)
@@ -586,23 +657,32 @@ final class MizanuViewModel: NSObject {
             postNativeNotification(for: alert)
         }
 
-        guard showHUD else { return }
-
         Task { @MainActor [weak self] in
             for step in 1...2 {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.visibleHUDAlerts.contains(where: { $0.id == simID }) else { return }
+                guard let self, self.simulatedActiveAlerts.contains(where: { $0.id == simID }) else { return }
                 alert.bytesFreed += 199_000_000
                 alert.lastUpdatedAt = Date()
                 if step == 2 {
                     alert.state = .completed
                     alert.bytesPerSecond = 0
-                    self.upsertHUDAlert(alert)
-                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
-                    self.scheduleAutoDismiss(for: simID)
+                    self.simulatedActiveAlerts.removeAll { $0.id == simID }
+                    self.activeAlerts = self.lastEngineActiveAlerts + self.simulatedActiveAlerts
+                    if showHUD && self.visibleHUDAlerts.contains(where: { $0.id == simID }) {
+                        self.upsertHUDAlert(alert)
+                        self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                        self.scheduleAutoDismiss(for: simID)
+                    }
+                    self.onStatusBarRefresh?()
                 } else {
-                    self.upsertHUDAlert(alert)
-                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                    if let idx = self.simulatedActiveAlerts.firstIndex(where: { $0.id == simID }) {
+                        self.simulatedActiveAlerts[idx] = alert
+                    }
+                    self.activeAlerts = self.lastEngineActiveAlerts + self.simulatedActiveAlerts
+                    if showHUD && self.visibleHUDAlerts.contains(where: { $0.id == simID }) {
+                        self.upsertHUDAlert(alert)
+                        self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                    }
                 }
             }
         }
@@ -610,10 +690,7 @@ final class MizanuViewModel: NSObject {
 
     func icon(for origin: ProcessOrigin) -> NSImage {
         if origin.key.pid < 0 && origin.bundlePath == nil {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
-                .applying(.init(paletteColors: [.systemTeal]))
-            return NSImage(systemSymbolName: "trash.circle.fill", accessibilityDescription: origin.name)?
-                .withSymbolConfiguration(cfg) ?? NSImage()
+            return Self.deletionFallbackIcon
         }
         let cacheKey = origin.bundlePath ?? origin.executablePath
         if !cacheKey.isEmpty, let cached = iconCache[cacheKey] {
@@ -655,8 +732,19 @@ final class MizanuViewModel: NSObject {
 
     private func applySettingsToEngine() {
         let currentSettings = settings
-        if currentSettings.popupMode == .macOSNotification || currentSettings.popupMode == .both {
-            requestNotificationPermissionIfNeeded()
+        if currentSettings.popupMode == .macOSNotification {
+            // Clear any open floating HUD cards so live counters don't freeze onscreen when switching modes.
+            if !visibleHUDAlerts.isEmpty {
+                for alert in visibleHUDAlerts {
+                    cancelAutoDismiss(for: alert.id)
+                }
+                hoveredAlertIDs.removeAll()
+                visibleHUDAlerts.removeAll()
+                onHUDAlertsChanged?([])
+            }
+            requestAndRefreshNotificationAuthorization()
+        } else if currentSettings.popupMode == .both {
+            requestAndRefreshNotificationAuthorization()
         }
         engine.updateSettings(currentSettings) { [weak self] output in
             Task { @MainActor [weak self] in
@@ -672,6 +760,7 @@ final class MizanuViewModel: NSObject {
         for event in output.events {
             switch event {
             case .started(let alert):
+                guard !dismissedAlertIDs.contains(alert.id) else { continue }
                 if settings.popupMode == .floatingHUD || settings.popupMode == .both {
                     upsertHUDAlert(alert)
                     hudChanged = true
@@ -681,11 +770,13 @@ final class MizanuViewModel: NSObject {
                 }
                 shouldRefreshVolumes = true
             case .updated(let alert):
+                guard !dismissedAlertIDs.contains(alert.id) else { continue }
                 if settings.popupMode == .floatingHUD || settings.popupMode == .both {
                     upsertHUDAlert(alert)
                     hudChanged = true
                 }
             case .completed(let alert):
+                dismissedAlertIDs.remove(alert.id)
                 if visibleHUDAlerts.contains(where: { $0.id == alert.id }) {
                     upsertHUDAlert(alert)
                     scheduleAutoDismiss(for: alert.id)
@@ -694,6 +785,7 @@ final class MizanuViewModel: NSObject {
                 alertActionErrors.removeValue(forKey: alert.id)
                 shouldRefreshVolumes = true
             case .dismissed(let id):
+                dismissedAlertIDs.remove(id)
                 if visibleHUDAlerts.contains(where: { $0.id == id }) {
                     removeHUDAlert(id: id)
                     hudChanged = true
@@ -702,6 +794,7 @@ final class MizanuViewModel: NSObject {
             }
         }
 
+        lastEngineActiveAlerts = output.activeAlerts
         activeAlerts = output.activeAlerts + simulatedActiveAlerts
         recentHistory = output.recentHistory
 
@@ -731,6 +824,7 @@ final class MizanuViewModel: NSObject {
     private func removeHUDAlert(id: UUID) {
         cancelAutoDismiss(for: id)
         hoveredAlertIDs.remove(id)
+        alertActionErrors.removeValue(forKey: id)
         visibleHUDAlerts.removeAll { $0.id == id }
     }
 
@@ -764,13 +858,14 @@ final class MizanuViewModel: NSObject {
             let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshVolumesAsync()
+                    self?.engine.refreshWatchPathsForMountChange()
                 }
             }
             mountObservers.append(obs)
         }
     }
 
-    private var canUseUserNotifications: Bool {
+    var canUseUserNotifications: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundlePath.hasSuffix(".app")
     }
 
@@ -779,11 +874,12 @@ final class MizanuViewModel: NSObject {
         UNUserNotificationCenter.current().delegate = self
     }
 
-    private func requestNotificationPermissionIfNeeded() {
+    private func requestAndRefreshNotificationAuthorization() {
         guard canUseUserNotifications else { return }
         Task { [weak self] in
-            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
-            self?.notificationsDenied = !granted
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            let notifSettings = await UNUserNotificationCenter.current().notificationSettings()
+            self?.notificationsDenied = (notifSettings.authorizationStatus == .denied)
         }
     }
 
