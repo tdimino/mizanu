@@ -60,9 +60,12 @@ struct SettingsView: View {
                     }
                 }
 
-                HStack {
-                    Button("Preview ≥ \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)) Alert Popup") {
+                HStack(spacing: 8) {
+                    Button("Preview Large Write") {
                         viewModel.triggerSimulatedAlert()
+                    }
+                    Button("Preview Space Freed") {
+                        viewModel.triggerSimulatedDeletionAlert()
                     }
                     Spacer()
                 }

@@ -46,14 +46,20 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
-            Button {
-                viewModel.triggerSimulatedAlert()
+            Menu {
+                Button("Preview Large Write") {
+                    viewModel.triggerSimulatedAlert()
+                }
+                Button("Preview Space Freed (Deletion)") {
+                    viewModel.triggerSimulatedDeletionAlert()
+                }
             } label: {
                 Image(systemName: "bell.badge")
                     .font(.system(size: 12))
             }
-            .buttonStyle(.borderless)
-            .help("Preview ≥ \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)) write popup")
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Preview ≥ \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)) write or deletion popup")
 
             Button {
                 onOpenSettings()
@@ -139,7 +145,7 @@ struct MenuBarPopoverView: View {
     private var writesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("LARGE WRITES (≥ \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)))")
+                Text("DISK ACTIVITY (≥ \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)))")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.secondary)
                     .tracking(0.6)
@@ -159,10 +165,10 @@ struct MenuBarPopoverView: View {
             let combined = combinedWrites
             if combined.isEmpty {
                 VStack(spacing: 4) {
-                    Text("No writes over \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)) yet.")
+                    Text("No writes or deletions over \(ByteFormatting.formatBytes(viewModel.settings.thresholdBytes)) yet.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("A popup will appear automatically with origin & destination whenever a process crosses the threshold.")
+                    Text("A popup will appear automatically—orange for large writes, teal for deletions & space freed.")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -343,6 +349,10 @@ private struct WriteHistoryRowView: View {
     let alert: WriteAlert
     let viewModel: DiskGuardViewModel
 
+    private var isDeletion: Bool {
+        alert.kind == .deletion
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -357,21 +367,8 @@ private struct WriteHistoryRowView: View {
                         Text(alert.origin.name)
                             .font(.system(.caption, weight: .semibold))
                             .lineLimit(1)
-                        if alert.state == .active {
-                            Text("WRITING")
-                                .font(.system(size: 8, weight: .bold))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.orange.opacity(0.2)))
-                                .foregroundStyle(.orange)
-                        } else if alert.state == .paused {
-                            Text("PAUSED")
-                                .font(.system(size: 8, weight: .bold))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.yellow.opacity(0.2)))
-                                .foregroundStyle(.yellow)
-                        }
+
+                        rowBadge
                     }
 
                     if let lineage = alert.origin.lineageSummary {
@@ -385,12 +382,17 @@ private struct WriteHistoryRowView: View {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(ByteFormatting.formatBytes(alert.bytesWritten))
+                    Text(isDeletion ? "−\(ByteFormatting.formatBytes(alert.primaryBytes))" : "+\(ByteFormatting.formatBytes(alert.bytesWritten))")
                         .font(.system(.caption, design: .rounded).weight(.semibold).monospacedDigit())
+                        .foregroundStyle(isDeletion ? Color.teal : Color.primary)
                     if alert.state == .active && alert.bytesPerSecond > 0 {
                         Text(ByteFormatting.formatRate(alert.bytesPerSecond))
                             .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(isDeletion ? Color.teal : Color.orange)
+                    } else if isDeletion && alert.bytesWritten > 0 {
+                        Text("Rewrote \(ByteFormatting.formatBytes(alert.bytesWritten))")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
                     } else {
                         Text(alert.lastUpdatedAt, style: .relative)
                             .font(.system(size: 10))
@@ -413,9 +415,9 @@ private struct WriteHistoryRowView: View {
             }
 
             HStack(spacing: 4) {
-                Text("To:")
+                Text(isDeletion ? "Freed:" : "To:")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isDeletion ? Color.teal : Color.secondary)
                 Text(alert.destination.displayPath)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.primary)
@@ -444,14 +446,63 @@ private struct WriteHistoryRowView: View {
                             .font(.system(size: 10))
                     }
                     .buttonStyle(.plain)
-                    .help("Reveal destination in Finder")
+                    .help(isDeletion ? "Open parent folder in Finder" : "Reveal destination in Finder")
                 }
             }
         }
         .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(alert.state == .active ? Color.orange.opacity(0.08) : Color.primary.opacity(0.04))
+                .fill(rowBackgroundColor)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(isDeletion ? Color.teal.opacity(0.25) : Color.clear, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var rowBadge: some View {
+        if isDeletion {
+            let label = alert.state == .active ? "DELETING" : "FREED"
+            HStack(spacing: 2) {
+                Image(systemName: alert.state == .active ? "trash.fill" : "sparkles")
+                    .font(.system(size: 7, weight: .bold))
+                Text(label)
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.teal.opacity(0.20)))
+            .foregroundStyle(.teal)
+        } else if alert.state == .active {
+            Text("WRITING")
+                .font(.system(size: 8, weight: .bold))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.orange.opacity(0.20)))
+                .foregroundStyle(.orange)
+        } else if alert.state == .paused {
+            Text("PAUSED")
+                .font(.system(size: 8, weight: .bold))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.yellow.opacity(0.20)))
+                .foregroundStyle(.yellow)
+        } else {
+            Text("WRITTEN")
+                .font(.system(size: 8, weight: .bold))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.orange.opacity(0.12)))
+                .foregroundStyle(.orange)
+        }
+    }
+
+    private var rowBackgroundColor: Color {
+        if isDeletion {
+            return alert.state == .active ? Color.teal.opacity(0.12) : Color.teal.opacity(0.06)
+        }
+        return alert.state == .active ? Color.orange.opacity(0.08) : Color.primary.opacity(0.04)
     }
 }

@@ -95,6 +95,22 @@ public struct VolumeSpaceMonitor: Sendable {
         }
     }
 
+    /// Lightweight 5-microsecond POSIX statfs snapshot of strictly free bytes per local mount point.
+    /// Used on the 1s polling tick to detect bulk deletions and space-reclaiming compactions.
+    public func quickFreeBytesByMountPoint() -> [String: UInt64] {
+        var result: [String: UInt64] = [:]
+        var mounts = localMountPointURLsFromGetFSStat().map(\.path)
+        if !mounts.contains("/") {
+            mounts.insert("/", at: 0)
+        }
+        for mount in mounts {
+            if let info = statfsInfo(for: mount) {
+                result[mount] = info.freeBytes
+            }
+        }
+        return result
+    }
+
     public func volumeName(forPath path: String) -> String {
         guard !path.isEmpty else { return "Macintosh HD" }
         var current = URL(fileURLWithPath: path)

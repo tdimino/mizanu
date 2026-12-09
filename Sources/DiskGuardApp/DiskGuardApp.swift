@@ -134,8 +134,9 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
             criticalPercent: viewModel.settings.lowSpaceCriticalPercent
         ) ?? .normal
         let hasActiveWrite = viewModel.activeWriteCount > 0
+        let hasActiveDeletion = viewModel.activeDeletionCount > 0
 
-        // Critical storage warning always takes visual priority over active write orange.
+        // Priority: critical storage (red) > active write (orange) > active deletion (teal) > warning storage (orange).
         let tintColor: NSColor?
         let symbolName: String
         if level == .critical {
@@ -144,6 +145,9 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         } else if hasActiveWrite {
             symbolName = "internaldrive.fill"
             tintColor = .systemOrange
+        } else if hasActiveDeletion {
+            symbolName = "trash.fill"
+            tintColor = .systemTeal
         } else if level == .warning {
             symbolName = "internaldrive"
             tintColor = .systemOrange

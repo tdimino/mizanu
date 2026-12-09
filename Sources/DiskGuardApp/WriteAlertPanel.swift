@@ -198,6 +198,10 @@ struct WriteAlertCardView: View {
         alert.origin.key.pid == 0
     }
 
+    private var isDeletion: Bool {
+        alert.kind == .deletion
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Top Status Row
@@ -206,14 +210,22 @@ struct WriteAlertCardView: View {
 
                 Spacer()
 
-                HStack(spacing: 6) {
-                    Text(ByteFormatting.formatBytes(alert.bytesWritten))
-                        .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
+                VStack(alignment: .trailing, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(primaryByteLabel)
+                            .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
+                            .foregroundStyle(isDeletion ? Color.teal : Color.primary)
 
-                    if alert.state == .active && alert.bytesPerSecond > 0 {
-                        Text("· \(ByteFormatting.formatRate(alert.bytesPerSecond))")
-                            .font(.system(.caption, design: .rounded).monospacedDigit())
+                        if alert.state == .active && alert.bytesPerSecond > 0 {
+                            Text("· \(ByteFormatting.formatRate(alert.bytesPerSecond))")
+                                .font(.system(.caption, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if isDeletion && alert.bytesWritten > 0 {
+                        Text("Rewrote \(ByteFormatting.formatBytes(alert.bytesWritten))")
+                            .font(.system(size: 10, design: .rounded).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -233,7 +245,7 @@ struct WriteAlertCardView: View {
 
             Divider()
 
-            // Origin Section
+            // Origin / Deleted By Section
             HStack(alignment: .top, spacing: 10) {
                 Image(nsImage: viewModel.icon(for: alert.origin))
                     .resizable()
@@ -243,16 +255,16 @@ struct WriteAlertCardView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Text("ORIGIN")
+                        Text(isDeletion ? "DELETED BY" : "ORIGIN")
                             .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isDeletion ? Color.teal : Color.secondary)
                             .tracking(0.6)
 
                         if alert.origin.key.pid > 0 {
                             Text("PID \(alert.origin.key.pid)")
                                 .font(.system(size: 9, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.tertiary)
-                        } else {
+                        } else if isSimulated {
                             Text("PREVIEW")
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.tertiary)
@@ -287,20 +299,20 @@ struct WriteAlertCardView: View {
                 }
             }
 
-            // Destination Section
+            // Destination / Deleted From Section
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text("DESTINATION")
+                    Text(isDeletion ? "DELETED FROM" : "DESTINATION")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isDeletion ? Color.teal : Color.secondary)
                         .tracking(0.6)
 
                     Text(alert.destination.volumeName)
                         .font(.system(size: 10, weight: .medium))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                        .foregroundStyle(Color.accentColor)
+                        .background(Capsule().fill((isDeletion ? Color.teal : Color.accentColor).opacity(0.14)))
+                        .foregroundStyle(isDeletion ? Color.teal : Color.accentColor)
                 }
 
                 Text(alert.destination.displayPath)
@@ -314,7 +326,7 @@ struct WriteAlertCardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.primary.opacity(0.05))
+                    .fill(isDeletion ? Color.teal.opacity(0.08) : Color.primary.opacity(0.05))
             )
 
             if let errorMsg = viewModel.actionError(for: alert.id) {
@@ -329,7 +341,7 @@ struct WriteAlertCardView: View {
                     Button {
                         viewModel.revealInFinder(path: alert.destination.primaryPath)
                     } label: {
-                        Label("Reveal", systemImage: "folder")
+                        Label(isDeletion ? "Open Folder" : "Reveal", systemImage: "folder")
                             .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
@@ -355,8 +367,10 @@ struct WriteAlertCardView: View {
 
                 if !isSimulated {
                     Menu {
-                        Button("Mute \"\(alert.origin.name)\"") {
-                            viewModel.muteProcess(alert.origin)
+                        if alert.origin.key.pid > 0 {
+                            Button("Mute \"\(alert.origin.name)\"") {
+                                viewModel.muteProcess(alert.origin)
+                            }
                         }
                         if !alert.destination.directoryPath.isEmpty {
                             Button("Ignore folder \(ByteFormatting.abbreviateHomePath(alert.destination.directoryPath))") {
@@ -374,7 +388,16 @@ struct WriteAlertCardView: View {
             }
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.regularMaterial)
+                if isDeletion {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.teal.opacity(0.06))
+                }
+            }
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
@@ -382,11 +405,24 @@ struct WriteAlertCardView: View {
         .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 6)
     }
 
+    private var primaryByteLabel: String {
+        if isDeletion {
+            return "−\(ByteFormatting.formatBytes(alert.primaryBytes))"
+        }
+        return "+\(ByteFormatting.formatBytes(alert.bytesWritten))"
+    }
+
     private var statusBadge: some View {
         HStack(spacing: 5) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
+            if isDeletion {
+                Image(systemName: alert.state == .completed ? "sparkles" : "trash.fill")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(statusColor)
+            } else {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+            }
             Text(statusTitle)
                 .font(.system(size: 10, weight: .bold))
                 .tracking(0.5)
@@ -394,10 +430,17 @@ struct WriteAlertCardView: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill(statusColor.opacity(0.14)))
+        .background(Capsule().fill(statusColor.opacity(0.15)))
     }
 
     private var statusTitle: String {
+        if isDeletion {
+            switch alert.state {
+            case .active: return "DELETING"
+            case .paused: return "PAUSED"
+            case .completed: return "SPACE FREED"
+            }
+        }
         switch alert.state {
         case .active: return "LARGE WRITE"
         case .paused: return "PAUSED"
@@ -406,14 +449,28 @@ struct WriteAlertCardView: View {
     }
 
     private var statusColor: Color {
+        if isDeletion {
+            switch alert.state {
+            case .active: return .teal
+            case .paused: return .yellow
+            case .completed: return .mint
+            }
+        }
         switch alert.state {
         case .active: return .orange
         case .paused: return .yellow
-        case .completed: return .green
+        case .completed: return .orange
         }
     }
 
     private var borderColor: Color {
+        if isDeletion {
+            switch alert.state {
+            case .active: return .teal.opacity(0.55)
+            case .paused: return .yellow.opacity(0.45)
+            case .completed: return .mint.opacity(0.45)
+            }
+        }
         switch alert.state {
         case .active: return .orange.opacity(0.45)
         case .paused: return .yellow.opacity(0.45)

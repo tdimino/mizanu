@@ -31,6 +31,35 @@ public protocol DestinationResolving: Sendable {
         sessionStart: Date,
         now: Date
     ) -> ResolvedWriteContext
+
+    func resolveDeletion(
+        volumeMountPoint: String,
+        since: Date,
+        now: Date
+    ) -> ResolvedWriteContext
+}
+
+public extension DestinationResolving {
+    func resolveDeletion(
+        volumeMountPoint: String,
+        since: Date,
+        now: Date
+    ) -> ResolvedWriteContext {
+        let volName = volumeMountPoint == "/" ? "Macintosh HD" : (volumeMountPoint as NSString).lastPathComponent
+        let origin = ProcessOrigin(
+            key: ProcessKey(pid: -1, startTimeSec: UInt64(max(0, since.timeIntervalSince1970)), startAbsTime: 0),
+            name: "Filesystem Cleanup",
+            executablePath: ""
+        )
+        let dest = WriteDestination(
+            primaryPath: volumeMountPoint,
+            directoryPath: volumeMountPoint,
+            displayPath: volName,
+            volumeName: volName,
+            fileCount: 0
+        )
+        return ResolvedWriteContext(origin: origin, destination: dest)
+    }
 }
 
 public struct LiveDestinationResolver: DestinationResolving, Sendable {
@@ -147,6 +176,77 @@ public struct LiveDestinationResolver: DestinationResolving, Sendable {
             confirmedWritePaths: confirmedPaths,
             observedFileSizes: updatedSizes
         )
+    }
+
+    public func resolveDeletion(
+        volumeMountPoint: String,
+        since: Date,
+        now: Date
+    ) -> ResolvedWriteContext {
+        let volName = volumeMonitor.volumeName(forPath: volumeMountPoint)
+        let removals = fsEvents?.recentDeletions(since: since.addingTimeInterval(-2.0)) ?? []
+
+        // Filter removals belonging to this volume.
+        let matchingPaths: [String] = removals.map(\.path).filter { path in
+            if volumeMountPoint == "/" {
+                return !path.hasPrefix("/Volumes/")
+            }
+            return path == volumeMountPoint || path.hasPrefix(volumeMountPoint + "/")
+        }
+
+        let destination: WriteDestination
+        if matchingPaths.isEmpty {
+            destination = WriteDestination(
+                primaryPath: volumeMountPoint,
+                directoryPath: volumeMountPoint,
+                displayPath: "\(volName) (freed blocks)",
+                volumeName: volName,
+                fileCount: 0
+            )
+        } else {
+            let unique = Array(Set(matchingPaths))
+            if unique.count == 1 {
+                let p = unique[0]
+                let dir = (p as NSString).deletingLastPathComponent
+                destination = WriteDestination(
+                    primaryPath: dir,
+                    directoryPath: dir,
+                    displayPath: ByteFormatting.abbreviateHomePath(p),
+                    volumeName: volName,
+                    fileCount: 1
+                )
+            } else if let commonDir = Self.commonParentDirectory(of: unique), !Self.isTooBroadDirectory(commonDir) {
+                destination = WriteDestination(
+                    primaryPath: commonDir,
+                    directoryPath: commonDir,
+                    displayPath: "\(ByteFormatting.abbreviateHomePath(commonDir)) (\(unique.count) items)",
+                    volumeName: volName,
+                    fileCount: unique.count,
+                    additionalPaths: Array(unique.prefix(10))
+                )
+            } else {
+                let firstDir = (unique[0] as NSString).deletingLastPathComponent
+                destination = WriteDestination(
+                    primaryPath: firstDir,
+                    directoryPath: firstDir,
+                    displayPath: "\(ByteFormatting.abbreviateHomePath(firstDir)) (\(unique.count) items)",
+                    volumeName: volName,
+                    fileCount: unique.count,
+                    additionalPaths: Array(unique.prefix(10))
+                )
+            }
+        }
+
+        let isTrash = matchingPaths.contains(where: { $0.contains("/.Trash/") || $0.hasSuffix("/.Trash") })
+        let originName = isTrash ? "Finder / Trash" : "Filesystem Cleanup"
+        let origin = ProcessOrigin(
+            key: ProcessKey(pid: -1, startTimeSec: UInt64(max(0, since.timeIntervalSince1970)), startAbsTime: 0),
+            name: originName,
+            executablePath: isTrash ? "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder" : "",
+            bundlePath: isTrash ? "/System/Library/CoreServices/Finder.app" : nil
+        )
+
+        return ResolvedWriteContext(origin: origin, destination: destination)
     }
 
     public static func buildDestination(

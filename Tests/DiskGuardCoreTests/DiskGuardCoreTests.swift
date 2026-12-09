@@ -566,4 +566,96 @@ struct DiskGuardCoreTests {
             #expect(root.freeNonPurgeableBytes <= root.totalBytes)
         }
     }
+
+    @Test("Pure bulk deletion (>=100MB freed) emits a .deletion alert with deleted folder attribution")
+    func pureBulkDeletionEmitsDeletionAlert() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let fsEvents = FSEventsTracker()
+        let resolver = LiveDestinationResolver(fsEvents: fsEvents)
+        let tracker = WriteSessionTracker(
+            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            resolver: resolver,
+            idleTimeoutSeconds: 4.0,
+            trackerStartDate: start
+        )
+
+        // Baseline: 100 GB free.
+        #expect(tracker.ingest(samples: [], volumeFreeBytes: ["/": 100_000_000_000], at: start).isEmpty)
+
+        // Inject FSEvents removals inside ~/.codex/packages/old-release and jump free space by +411 MB.
+        let t1 = start.addingTimeInterval(1)
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Users/tom/.codex/packages/old/bin/codex", timestamp: t1))
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Users/tom/.codex/packages/old/lib/helper.dylib", timestamp: t1))
+
+        let events = tracker.ingest(samples: [], volumeFreeBytes: ["/": 100_411_000_000], at: t1)
+        #expect(events.count == 1)
+        guard case .started(let alert) = events[0] else {
+            Issue.record("Expected .started deletion alert, got \(events)")
+            return
+        }
+        #expect(alert.kind == .deletion)
+        #expect(alert.bytesFreed == 411_000_000)
+        #expect(alert.bytesWritten == 0)
+        #expect(alert.destination.displayPath.contains(".codex/packages/old (2 items)"))
+
+        // Idle completion moves it to recentHistory with kind == .deletion.
+        let doneEvents = tracker.ingest(samples: [], volumeFreeBytes: ["/": 100_411_000_000], at: start.addingTimeInterval(7))
+        #expect(doneEvents.count == 1)
+        guard case .completed(let completed) = doneEvents[0] else {
+            Issue.record("Expected .completed deletion alert")
+            return
+        }
+        #expect(completed.kind == .deletion)
+    }
+
+    @Test("Space-reclaiming rewrite/compaction (like strip or VACUUM) classifies as .deletion without duplicate alert")
+    func spaceReclaimingCompactionClassifiesAsDeletion() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let resolver = MockResolver(
+            originFactory: { ProcessOrigin(key: $0.key, name: "python3", executablePath: "/usr/bin/python3") },
+            destinationFactory: { _ in
+                WriteDestination(
+                    primaryPath: "/Users/tom/.codex/sessions/rollout.jsonl",
+                    directoryPath: "/Users/tom/.codex/sessions",
+                    displayPath: "~/.codex/sessions/rollout.jsonl",
+                    volumeName: "Macintosh HD"
+                )
+            }
+        )
+        let tracker = WriteSessionTracker(
+            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            resolver: resolver,
+            trackerStartDate: start
+        )
+
+        let key = ProcessKey(pid: 9191, startTimeSec: 1_699_999_000, startAbsTime: 9191)
+        let baseSample = ProcessWriteSample(key: key, logicalWrites: 0, physicalWrites: 0, name: "python3", executablePath: "/usr/bin/python3", parentPid: 1)
+        #expect(tracker.ingest(samples: [baseSample], volumeFreeBytes: ["/": 100_000_000_000], at: start).isEmpty)
+
+        // python3 rewrites 200 MB while net free space jumps by +1.5 GB (stripping 1.7 GB -> 200 MB).
+        let compactSample = ProcessWriteSample(key: key, logicalWrites: 200_000_000, physicalWrites: 200_000_000, name: "python3", executablePath: "/usr/bin/python3", parentPid: 1)
+        let events = tracker.ingest(samples: [compactSample], volumeFreeBytes: ["/": 101_500_000_000], at: start.addingTimeInterval(2))
+
+        // Must emit exactly ONE alert (no duplicate volume-level deletion alert) styled as .deletion.
+        #expect(events.count == 1)
+        guard case .started(let alert) = events[0] else {
+            Issue.record("Expected single .started compaction deletion alert, got \(events)")
+            return
+        }
+        #expect(alert.kind == .deletion)
+        #expect(alert.bytesFreed == 1_500_000_000)
+        #expect(alert.bytesWritten == 200_000_000)
+        #expect(alert.origin.name == "python3")
+    }
+
+    @Test("Deletions inside ~/.Trash attribute Finder / Trash as origin")
+    func trashDeletionAttributesFinderTrash() {
+        let now = Date(timeIntervalSince1970: 1_700_000_010)
+        let fsEvents = FSEventsTracker()
+        fsEvents.injectRemovalForTesting(RecentRemovalEvent(path: "/Users/tom/.Trash/huge-video.mov", timestamp: now))
+        let resolver = LiveDestinationResolver(fsEvents: fsEvents)
+        let ctx = resolver.resolveDeletion(volumeMountPoint: "/", since: now.addingTimeInterval(-2), now: now)
+        #expect(ctx.origin.name == "Finder / Trash")
+        #expect(ctx.destination.displayPath.contains(".Trash/huge-video.mov"))
+    }
 }

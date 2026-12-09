@@ -170,6 +170,11 @@ public struct WriteDestination: Sendable, Equatable, Codable {
     )
 }
 
+public enum DiskActivityKind: String, Sendable, Codable, Equatable {
+    case write
+    case deletion
+}
+
 public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
     public enum State: String, Sendable, Codable, Equatable {
         case active
@@ -179,9 +184,12 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
 
     public let id: UUID
     public let sessionKey: ProcessKey
+    public var kind: DiskActivityKind
     public var origin: ProcessOrigin
     public var destination: WriteDestination
     public var bytesWritten: UInt64
+    /// Net disk space reclaimed (populated for `.deletion` and space-reclaiming compactions).
+    public var bytesFreed: UInt64
     public var bytesPerSecond: Double
     public let startedAt: Date
     public var lastUpdatedAt: Date
@@ -190,9 +198,11 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
     public init(
         id: UUID = UUID(),
         sessionKey: ProcessKey,
+        kind: DiskActivityKind = .write,
         origin: ProcessOrigin,
         destination: WriteDestination,
         bytesWritten: UInt64,
+        bytesFreed: UInt64 = 0,
         bytesPerSecond: Double,
         startedAt: Date,
         lastUpdatedAt: Date,
@@ -200,13 +210,20 @@ public struct WriteAlert: Identifiable, Sendable, Equatable, Codable {
     ) {
         self.id = id
         self.sessionKey = sessionKey
+        self.kind = kind
         self.origin = origin
         self.destination = destination
         self.bytesWritten = bytesWritten
+        self.bytesFreed = bytesFreed
         self.bytesPerSecond = bytesPerSecond
         self.startedAt = startedAt
         self.lastUpdatedAt = lastUpdatedAt
         self.state = state
+    }
+
+    /// Primary byte magnitude displayed for this alert (freed bytes for deletions, written bytes for writes).
+    public var primaryBytes: UInt64 {
+        kind == .deletion ? max(bytesFreed, bytesWritten) : bytesWritten
     }
 }
 

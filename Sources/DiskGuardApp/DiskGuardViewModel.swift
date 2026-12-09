@@ -198,7 +198,8 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
         }
 
         let samples = inspector.sampleAllProcesses()
-        let ingestEvents = tracker.ingest(samples: samples, at: now)
+        let freeByMount = volumeMonitor.quickFreeBytesByMountPoint()
+        let ingestEvents = tracker.ingest(samples: samples, volumeFreeBytes: freeByMount, at: now)
         let allEvents = reconciledEvents + ingestEvents
 
         if !allEvents.isEmpty {
@@ -261,7 +262,11 @@ final class DiskGuardViewModel: NSObject {
     }
 
     var activeWriteCount: Int {
-        activeAlerts.count
+        activeAlerts.filter { $0.kind == .write }.count
+    }
+
+    var activeDeletionCount: Int {
+        activeAlerts.filter { $0.kind == .deletion }.count
     }
 
     var launchAtLoginState: LaunchAtLoginState {
@@ -536,7 +541,80 @@ final class DiskGuardViewModel: NSObject {
         }
     }
 
+    /// Fires a simulated large-deletion / space-freed preview respecting PopupPresentationMode.
+    func triggerSimulatedDeletionAlert() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let sampleDir = "\(home)/.codex/packages/app-server-daemon/releases"
+        let simID = UUID()
+        let key = ProcessKey(pid: 0, startTimeSec: UInt64(Date().timeIntervalSince1970), startAbsTime: 0)
+        let origin = ProcessOrigin(
+            key: key,
+            name: "Finder / Trash (Preview)",
+            executablePath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+            bundlePath: "/System/Library/CoreServices/Finder.app"
+        )
+        let dest = WriteDestination(
+            primaryPath: sampleDir,
+            directoryPath: sampleDir,
+            displayPath: "~/.codex/packages/app-server-daemon/releases (18 items)",
+            volumeName: primaryVolume?.name ?? "Macintosh HD",
+            fileCount: 18
+        )
+        let baseFreed = max(settings.thresholdBytes + 112_000_000, 212_000_000)
+        var alert = WriteAlert(
+            id: simID,
+            sessionKey: key,
+            kind: .deletion,
+            origin: origin,
+            destination: dest,
+            bytesWritten: 0,
+            bytesFreed: baseFreed,
+            bytesPerSecond: 185_000_000,
+            startedAt: Date(),
+            lastUpdatedAt: Date(),
+            state: .active
+        )
+
+        let showHUD = (settings.popupMode == .floatingHUD || settings.popupMode == .both)
+        let showNotif = (settings.popupMode == .macOSNotification || settings.popupMode == .both)
+
+        if showHUD {
+            upsertHUDAlert(alert)
+            onHUDAlertsChanged?(visibleHUDAlerts)
+        }
+        if showNotif {
+            postNativeNotification(for: alert)
+        }
+
+        guard showHUD else { return }
+
+        Task { @MainActor [weak self] in
+            for step in 1...2 {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.visibleHUDAlerts.contains(where: { $0.id == simID }) else { return }
+                alert.bytesFreed += 199_000_000
+                alert.lastUpdatedAt = Date()
+                if step == 2 {
+                    alert.state = .completed
+                    alert.bytesPerSecond = 0
+                    self.upsertHUDAlert(alert)
+                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                    self.scheduleAutoDismiss(for: simID)
+                } else {
+                    self.upsertHUDAlert(alert)
+                    self.onHUDAlertsChanged?(self.visibleHUDAlerts)
+                }
+            }
+        }
+    }
+
     func icon(for origin: ProcessOrigin) -> NSImage {
+        if origin.key.pid < 0 && origin.bundlePath == nil {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .medium)
+                .applying(.init(paletteColors: [.systemTeal]))
+            return NSImage(systemSymbolName: "trash.circle.fill", accessibilityDescription: origin.name)?
+                .withSymbolConfiguration(cfg) ?? NSImage()
+        }
         let cacheKey = origin.bundlePath ?? origin.executablePath
         if !cacheKey.isEmpty, let cached = iconCache[cacheKey] {
             return cached
@@ -712,17 +790,27 @@ final class DiskGuardViewModel: NSObject {
     private func postNativeNotification(for alert: WriteAlert) {
         guard canUseUserNotifications else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Large Write: \(ByteFormatting.formatBytes(alert.bytesWritten))"
-        var subtitleParts = [alert.origin.name]
-        if let lineage = alert.origin.lineageSummary {
-            subtitleParts.append("via \(lineage)")
+        if alert.kind == .deletion {
+            content.title = "Space Freed: \(ByteFormatting.formatBytes(alert.primaryBytes))"
+            content.subtitle = "Deleted by \(alert.origin.name)"
+            var body = "Deleted from: \(alert.destination.displayPath) (\(alert.destination.volumeName))"
+            if alert.bytesWritten > 0 {
+                body += "\nRewrote \(ByteFormatting.formatBytes(alert.bytesWritten)) during compaction"
+            }
+            content.body = body
+        } else {
+            content.title = "Large Write: \(ByteFormatting.formatBytes(alert.bytesWritten))"
+            var subtitleParts = [alert.origin.name]
+            if let lineage = alert.origin.lineageSummary {
+                subtitleParts.append("via \(lineage)")
+            }
+            content.subtitle = subtitleParts.joined(separator: " ")
+            var body = "Destination: \(alert.destination.displayPath) (\(alert.destination.volumeName))"
+            if let src = alert.origin.sourceSummary {
+                body = "Origin: \(src)\n" + body
+            }
+            content.body = body
         }
-        content.subtitle = subtitleParts.joined(separator: " ")
-        var body = "Destination: \(alert.destination.displayPath) (\(alert.destination.volumeName))"
-        if let src = alert.origin.sourceSummary {
-            body = "Origin: \(src)\n" + body
-        }
-        content.body = body
         content.sound = .default
         if !alert.destination.primaryPath.isEmpty {
             content.userInfo = ["destinationPath": alert.destination.primaryPath]

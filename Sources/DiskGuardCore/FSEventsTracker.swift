@@ -16,6 +16,16 @@ public struct RecentFileEvent: Sendable, Equatable {
     }
 }
 
+public struct RecentRemovalEvent: Sendable, Equatable {
+    public let path: String
+    public let timestamp: Date
+
+    public init(path: String, timestamp: Date) {
+        self.path = path
+        self.timestamp = timestamp
+    }
+}
+
 /// Passive, bounded FSEvents ring buffer for correlating rapid writes whose FDs close between 1s samples.
 public final class FSEventsTracker: @unchecked Sendable {
     private final class WeakBox {
@@ -35,8 +45,10 @@ public final class FSEventsTracker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.diskguard.fsevents", qos: .utility)
 
     private var recentEvents: [RecentFileEvent] = []
+    private var recentRemovals: [RecentRemovalEvent] = []
     private var knownSizes: [String: SizeRecord] = [:]
     private let maxBufferedEvents = 600
+    private let maxBufferedRemovals = 400
     private let maxKnownSizes = 4_000
     private let retentionSeconds: TimeInterval = 35
 
@@ -94,6 +106,7 @@ public final class FSEventsTracker: @unchecked Sendable {
 
             var candidates: [(path: String, isCreated: Bool)] = []
             candidates.reserveCapacity(count)
+            var removedPaths: [String] = []
 
             // Exclude ItemInodeMetaMod to avoid Spotlight/xattr/chmod false writes on untouched huge files.
             let interestingMask = UInt32(
@@ -102,21 +115,34 @@ public final class FSEventsTracker: @unchecked Sendable {
                     | kFSEventStreamEventFlagItemRenamed
             )
             let createdBit = UInt32(kFSEventStreamEventFlagItemCreated)
+            let renamedBit = UInt32(kFSEventStreamEventFlagItemRenamed)
             let dirBit = UInt32(kFSEventStreamEventFlagItemIsDir)
             let removedBit = UInt32(kFSEventStreamEventFlagItemRemoved)
 
             for i in 0..<count {
                 let flag = eventFlags[i]
-                if (flag & dirBit) != 0 || (flag & removedBit) != 0 {
+                let path = swiftPaths[i]
+                if (flag & removedBit) != 0 {
+                    removedPaths.append(path)
+                    continue
+                }
+                if (flag & renamedBit) != 0 && path.contains("/.Trash/") {
+                    removedPaths.append(path)
+                    continue
+                }
+                if (flag & dirBit) != 0 {
                     continue
                 }
                 if (flag & interestingMask) != 0 {
-                    candidates.append((swiftPaths[i], (flag & createdBit) != 0))
+                    candidates.append((path, (flag & createdBit) != 0))
                 }
             }
 
             if !candidates.isEmpty {
                 tracker.recordModifiedPaths(candidates)
+            }
+            if !removedPaths.isEmpty {
+                tracker.recordRemovedPaths(removedPaths)
             }
         }
 
@@ -197,6 +223,40 @@ public final class FSEventsTracker: @unchecked Sendable {
         recentEvents.append(event)
         pruneLocked(now: now)
         return event
+    }
+
+    /// Returns recent file/directory removals within the specified window.
+    public func recentDeletions(since cutoff: Date) -> [RecentRemovalEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recentRemovals.filter { $0.timestamp >= cutoff }
+    }
+
+    /// Injects a synthetic removal event directly (useful for deterministic unit tests).
+    public func injectRemovalForTesting(_ event: RecentRemovalEvent) {
+        lock.lock()
+        recentRemovals.append(event)
+        lock.unlock()
+    }
+
+    private func recordRemovedPaths(_ paths: [String]) {
+        let now = Date()
+        let valid = paths.filter { !Self.shouldIgnorePath($0) }
+        guard !valid.isEmpty else { return }
+
+        lock.lock()
+        for path in valid {
+            knownSizes.removeValue(forKey: path)
+            recentRemovals.append(RecentRemovalEvent(path: path, timestamp: now))
+        }
+        let expiry = now.addingTimeInterval(-retentionSeconds)
+        if recentRemovals.count > maxBufferedRemovals {
+            recentRemovals.removeAll { $0.timestamp < expiry }
+            if recentRemovals.count > maxBufferedRemovals {
+                recentRemovals.removeFirst(recentRemovals.count - maxBufferedRemovals)
+            }
+        }
+        lock.unlock()
     }
 
     /// Injects a synthetic event directly (useful for deterministic unit tests).
