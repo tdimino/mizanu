@@ -1,12 +1,12 @@
 import AppKit
 import Darwin
-import DiskGuardCore
+import MizanuCore
 import SwiftUI
 
 @main
 @MainActor
-final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    private static let sharedDelegate = DiskGuardAppDelegate()
+final class MizanuAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private static let sharedDelegate = MizanuAppDelegate()
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -14,7 +14,7 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
     private var hudController: WriteAlertPanelController?
     private var outsideClickMonitor: Any?
     private var instanceLockFD: Int32 = -1
-    private let viewModel = DiskGuardViewModel()
+    private let viewModel = MizanuViewModel()
 
     static func main() {
         let app = NSApplication.shared
@@ -75,7 +75,7 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         let lockDir = (appSupport ?? URL(fileURLWithPath: NSTemporaryDirectory()))
-            .appendingPathComponent("DiskGuard", isDirectory: true)
+            .appendingPathComponent("Mizanu", isDirectory: true)
         try? FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
         let lockPath = lockDir.appendingPathComponent("instance.lock").path
 
@@ -159,13 +159,13 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         let baseConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         if let tintColor {
             let paletteConfig = baseConfig.applying(.init(paletteColors: [tintColor]))
-            if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "DiskGuard")?
+            if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mizanu")?
                 .withSymbolConfiguration(paletteConfig)
             {
                 image.isTemplate = false
                 button.image = image
             }
-        } else if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "DiskGuard")?
+        } else if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Mizanu")?
             .withSymbolConfiguration(baseConfig)
         {
             image.isTemplate = true
@@ -198,7 +198,7 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         button.attributedTitle = NSAttributedString(string: titleString, attributes: attrs)
 
         if let primary {
-            button.toolTip = "DiskGuard — \(primary.name): \(ByteFormatting.formatBytes(primary.availableImportantBytes)) available (\(ByteFormatting.formatBytes(primary.freeNonPurgeableBytes)) free)"
+            button.toolTip = "Mizanu — \(primary.name): \(ByteFormatting.formatBytes(primary.availableImportantBytes)) available (\(ByteFormatting.formatBytes(primary.freeNonPurgeableBytes)) free)"
         }
     }
 
@@ -248,7 +248,7 @@ final class DiskGuardAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
         let controller = NSHostingController(rootView: SettingsView(viewModel: viewModel))
         let window = NSWindow(contentViewController: controller)
-        window.title = "DiskGuard Settings"
+        window.title = "Mizanu Settings"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.center()
         window.isReleasedWhenClosed = false

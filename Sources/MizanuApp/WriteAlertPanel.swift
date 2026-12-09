@@ -1,5 +1,5 @@
 import AppKit
-import DiskGuardCore
+import MizanuCore
 import SwiftUI
 
 private final class NonActivatingHUDPanel: NSPanel {
@@ -11,7 +11,7 @@ private final class NonActivatingHUDPanel: NSPanel {
 final class WriteAlertPanelController {
     private var panel: NonActivatingHUDPanel?
     private var hostingView: NSHostingView<WriteAlertStackView>?
-    private let viewModel: DiskGuardViewModel
+    private let viewModel: MizanuViewModel
     private let panelWidth: CGFloat = 408 // 376 card + 16pt shadow padding each side
 
     private var hideGeneration: Int = 0
@@ -19,7 +19,7 @@ final class WriteAlertPanelController {
     private var anchoredScreen: NSScreen?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
 
-    init(viewModel: DiskGuardViewModel) {
+    init(viewModel: MizanuViewModel) {
         self.viewModel = viewModel
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -166,7 +166,7 @@ final class WriteAlertPanelController {
 }
 
 struct WriteAlertStackView: View {
-    let viewModel: DiskGuardViewModel
+    let viewModel: MizanuViewModel
     let onLayoutChange: () -> Void
 
     var body: some View {
@@ -192,7 +192,7 @@ struct WriteAlertStackView: View {
 
 struct WriteAlertCardView: View {
     let alert: WriteAlert
-    let viewModel: DiskGuardViewModel
+    let viewModel: MizanuViewModel
 
     private var isSimulated: Bool {
         alert.origin.key.pid == 0

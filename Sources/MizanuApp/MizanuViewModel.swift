@@ -1,12 +1,12 @@
 import AppKit
-import DiskGuardCore
+import MizanuCore
 import Foundation
 import Observation
 import UserNotifications
 
 /// Runs all Darwin/libproc/FSEvents polling and write-session tracking strictly off the main thread.
 private final class BackgroundWriteEngine: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.diskguard.engine", qos: .utility)
+    private let queue = DispatchQueue(label: "com.mizanu.engine", qos: .utility)
     private let inspector: LibProcInspector
     private let volumeMonitor: VolumeSpaceMonitor
     private let fsEventsTracker: FSEventsTracker
@@ -23,7 +23,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
     }
 
     init(
-        initialSettings: DiskGuardSettings,
+        initialSettings: MizanuSettings,
         inspector: LibProcInspector,
         volumeMonitor: VolumeSpaceMonitor
     ) {
@@ -94,7 +94,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
         }
     }
 
-    func updateSettings(_ newSettings: DiskGuardSettings, completion: @escaping @Sendable (TickOutput) -> Void) {
+    func updateSettings(_ newSettings: MizanuSettings, completion: @escaping @Sendable (TickOutput) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
             if newSettings.monitoringEnabled {
@@ -214,7 +214,7 @@ private final class BackgroundWriteEngine: @unchecked Sendable {
 
 @MainActor
 @Observable
-final class DiskGuardViewModel: NSObject {
+final class MizanuViewModel: NSObject {
     private(set) var volumes: [VolumeInfo] = []
     private(set) var activeAlerts: [WriteAlert] = []
     private(set) var visibleHUDAlerts: [WriteAlert] = []
@@ -225,7 +225,7 @@ final class DiskGuardViewModel: NSObject {
     private var alertActionErrors: [UUID: String] = [:]
     private var simulatedActiveAlerts: [WriteAlert] = []
 
-    var settings: DiskGuardSettings {
+    var settings: MizanuSettings {
         didSet {
             preferencesStore.save(settings)
             applySettingsToEngine()
@@ -278,7 +278,7 @@ final class DiskGuardViewModel: NSObject {
             try preferencesStore.setLaunchAtLogin(enabled)
             return nil
         } catch {
-            return "Install DiskGuard.app in /Applications to enable Launch at Login (\(error.localizedDescription))."
+            return "Install Mizanu.app in /Applications to enable Launch at Login (\(error.localizedDescription))."
         }
     }
 
@@ -821,7 +821,7 @@ final class DiskGuardViewModel: NSObject {
     }
 }
 
-extension DiskGuardViewModel: UNUserNotificationCenterDelegate {
+extension MizanuViewModel: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,

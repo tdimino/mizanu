@@ -70,7 +70,7 @@ public final class LibProcInspector: @unchecked Sendable {
         "launchd", "windowserver", "loginwindow", "dock", "finder",
         "systemuiserver", "controlcenter", "cfprefsd", "distnoted",
         "usernotificationcenter", "notificationcenter", "securityagent",
-        "coreauthd", "lsd", "mds", "trustd", "diskguard"
+        "coreauthd", "lsd", "mds", "trustd", "mizanu"
     ]
 
     private struct CachedProcessMeta {

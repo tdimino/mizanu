@@ -1,4 +1,4 @@
-import DiskGuardCore
+import MizanuCore
 import Foundation
 import ServiceManagement
 
@@ -11,21 +11,21 @@ enum LaunchAtLoginState: Equatable {
 @MainActor
 final class PreferencesStore {
     private let defaults: UserDefaults
-    private let key = "com.diskguard.settings.v1"
+    private let key = "com.mizanu.settings.v1"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
-    func load() -> DiskGuardSettings {
+    func load() -> MizanuSettings {
         guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(DiskGuardSettings.self, from: data) else {
-            return DiskGuardSettings()
+              let decoded = try? JSONDecoder().decode(MizanuSettings.self, from: data) else {
+            return MizanuSettings()
         }
         return decoded
     }
 
-    func save(_ settings: DiskGuardSettings) {
+    func save(_ settings: MizanuSettings) {
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: key)
         }

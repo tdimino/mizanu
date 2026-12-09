@@ -2,27 +2,27 @@
 import PackageDescription
 
 let package = Package(
-    name: "DiskGuard",
+    name: "Mizanu",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .library(name: "DiskGuardCore", targets: ["DiskGuardCore"]),
-        .executable(name: "DiskGuard", targets: ["DiskGuardApp"])
+        .library(name: "MizanuCore", targets: ["MizanuCore"]),
+        .executable(name: "Mizanu", targets: ["MizanuApp"])
     ],
     targets: [
         .target(
-            name: "DiskGuardCore",
-            path: "Sources/DiskGuardCore",
+            name: "MizanuCore",
+            path: "Sources/MizanuCore",
             linkerSettings: [
                 .linkedFramework("CoreServices"),
                 .linkedFramework("Foundation")
             ]
         ),
         .executableTarget(
-            name: "DiskGuardApp",
-            dependencies: ["DiskGuardCore"],
-            path: "Sources/DiskGuardApp",
+            name: "MizanuApp",
+            dependencies: ["MizanuCore"],
+            path: "Sources/MizanuApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
@@ -31,9 +31,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "DiskGuardCoreTests",
-            dependencies: ["DiskGuardCore"],
-            path: "Tests/DiskGuardCoreTests"
+            name: "MizanuCoreTests",
+            dependencies: ["MizanuCore"],
+            path: "Tests/MizanuCoreTests"
         )
     ]
 )

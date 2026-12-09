@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="DiskGuard"
-BUNDLE_ID="com.tomdimino.diskguard"
+APP_NAME="Mizanu"
+BUNDLE_ID="com.tomdimino.mizanu"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -11,7 +11,7 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 MODULE_CACHE="${ROOT_DIR}/.build/module-cache"
 ICONSET_DIR="${ROOT_DIR}/.build/AppIcon.iconset"
-SIGN_IDENTITY="${DISKGUARD_SIGN_IDENTITY:--}"
+SIGN_IDENTITY="${MIZANU_SIGN_IDENTITY:--}"
 
 mkdir -p "${MODULE_CACHE}"
 
@@ -78,11 +78,11 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>DiskGuard inspects download metadata (WhereFroms) to identify the origin of large (>100 MB) writes.</string>
+    <string>Mizanu inspects download metadata (WhereFroms) to identify the origin of large (>100 MB) writes.</string>
     <key>NSDesktopFolderUsageDescription</key>
-    <string>DiskGuard inspects file sizes on Desktop to identify the destination of large (>100 MB) writes.</string>
+    <string>Mizanu inspects file sizes on Desktop to identify the destination of large (>100 MB) writes.</string>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>DiskGuard inspects file sizes in Documents to identify the destination of large (>100 MB) writes.</string>
+    <string>Mizanu inspects file sizes in Documents to identify the destination of large (>100 MB) writes.</string>
     <key>NSSupportsAutomaticTermination</key>
     <false/>
     <key>NSSupportsSuddenTermination</key>

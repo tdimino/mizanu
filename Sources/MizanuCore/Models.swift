@@ -243,7 +243,7 @@ public enum PopupPresentationMode: String, CaseIterable, Sendable, Codable, Iden
     public var id: String { rawValue }
 }
 
-public struct DiskGuardSettings: Sendable, Equatable, Codable {
+public struct MizanuSettings: Sendable, Equatable, Codable {
     /// Default 100 MB (SI decimal, matching macOS Finder).
     public static let defaultThresholdBytes: UInt64 = 100_000_000
 
@@ -258,7 +258,7 @@ public struct DiskGuardSettings: Sendable, Equatable, Codable {
     public var monitoringEnabled: Bool
 
     public init(
-        thresholdBytes: UInt64 = DiskGuardSettings.defaultThresholdBytes,
+        thresholdBytes: UInt64 = MizanuSettings.defaultThresholdBytes,
         lowSpaceWarningPercent: Double = 15.0,
         lowSpaceCriticalPercent: Double = 10.0,
         menuBarStyle: MenuBarDisplayStyle = .iconAndSpace,

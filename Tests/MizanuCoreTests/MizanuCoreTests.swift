@@ -1,5 +1,5 @@
 import Darwin
-import DiskGuardCore
+import MizanuCore
 import Foundation
 import Testing
 
@@ -25,8 +25,8 @@ struct MockResolver: DestinationResolving {
     }
 }
 
-@Suite("DiskGuardCore Unit & Integration Tests")
-struct DiskGuardCoreTests {
+@Suite("MizanuCore Unit & Integration Tests")
+struct MizanuCoreTests {
     @Test("Sub-100MB writes do not trigger an alert")
     func subThresholdWritesStaySilent() {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
@@ -42,7 +42,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             trackerStartDate: start
         )
@@ -79,7 +79,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             trackerStartDate: start
         )
@@ -128,7 +128,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             idleTimeoutSeconds: 5.0,
             trackerStartDate: start
@@ -187,7 +187,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 1_000_000),
+            settings: MizanuSettings(thresholdBytes: 1_000_000),
             resolver: resolver,
             idleTimeoutSeconds: 5.0,
             trackerStartDate: start
@@ -246,7 +246,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             idleTimeoutSeconds: 5.0,
             trackerStartDate: start
@@ -288,7 +288,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             trackerStartDate: start
         )
@@ -326,7 +326,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             trackerStartDate: start
         )
@@ -372,7 +372,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 500_000),
+            settings: MizanuSettings(thresholdBytes: 500_000),
             resolver: resolver,
             trackerStartDate: start
         )
@@ -436,16 +436,16 @@ struct DiskGuardCoreTests {
         #expect(grew?.growthBytes == 2_000_000)
     }
 
-    @Test("DiskGuardSettings.isIgnored handles tilde, root, whitespace, and case-insensitive APFS paths")
+    @Test("MizanuSettings.isIgnored handles tilde, root, whitespace, and case-insensitive APFS paths")
     func ignoredPathMatchingEdgeCases() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let settings = DiskGuardSettings(ignoredPathPrefixes: ["  ~/Downloads ", "/Volumes/Scratch"])
+        let settings = MizanuSettings(ignoredPathPrefixes: ["  ~/Downloads ", "/Volumes/Scratch"])
         #expect(settings.isIgnored(path: "\(home)/downloads/file.dmg"))
         #expect(settings.isIgnored(path: "\(home)/Downloads/sub/file.dmg"))
         #expect(settings.isIgnored(path: "/volumes/scratch/temp.bin"))
         #expect(!settings.isIgnored(path: "\(home)/Documents/file.dmg"))
 
-        let rootIgnore = DiskGuardSettings(ignoredPathPrefixes: ["/"])
+        let rootIgnore = MizanuSettings(ignoredPathPrefixes: ["/"])
         #expect(rootIgnore.isIgnored(path: "/Users/anything/file.bin"))
     }
 
@@ -470,7 +470,7 @@ struct DiskGuardCoreTests {
     @Test("Live macOS integration: detects real 105MB write with exact origin source, WhereFroms URL & destination paths")
     func liveMacOSReal105MBWriteAttribution() throws {
         let scratchRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/diskguard-live-test-\(UUID().uuidString)")
+            .appendingPathComponent(".build/mizanu-live-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratchRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratchRoot) }
 
@@ -484,7 +484,7 @@ struct DiskGuardCoreTests {
         let volumeMonitor = VolumeSpaceMonitor()
         let resolver = LiveDestinationResolver(inspector: inspector, volumeMonitor: volumeMonitor)
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             isProcessAlive: { inspector.isProcessAlive(pid: $0) }
         )
@@ -573,7 +573,7 @@ struct DiskGuardCoreTests {
         let fsEvents = FSEventsTracker()
         let resolver = LiveDestinationResolver(fsEvents: fsEvents)
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             idleTimeoutSeconds: 4.0,
             trackerStartDate: start
@@ -623,7 +623,7 @@ struct DiskGuardCoreTests {
             }
         )
         let tracker = WriteSessionTracker(
-            settings: DiskGuardSettings(thresholdBytes: 100_000_000),
+            settings: MizanuSettings(thresholdBytes: 100_000_000),
             resolver: resolver,
             trackerStartDate: start
         )

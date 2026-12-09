@@ -1,8 +1,8 @@
-import DiskGuardCore
+import MizanuCore
 import SwiftUI
 
 struct MenuBarPopoverView: View {
-    let viewModel: DiskGuardViewModel
+    let viewModel: MizanuViewModel
     let onOpenSettings: () -> Void
     let onQuit: () -> Void
 
@@ -39,7 +39,7 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(headerAccentColor)
 
-            Text("DiskGuard")
+            Text("Mizanu")
                 .font(.system(.headline, weight: .semibold))
 
             statusPill
@@ -77,7 +77,7 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 12))
             }
             .buttonStyle(.borderless)
-            .help("Quit DiskGuard")
+            .help("Quit Mizanu")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -241,7 +241,7 @@ struct MenuBarPopoverView: View {
 
 private struct VolumeRowView: View {
     let volume: VolumeInfo
-    let viewModel: DiskGuardViewModel
+    let viewModel: MizanuViewModel
 
     var body: some View {
         let level = volume.lowSpaceLevel(
@@ -347,7 +347,7 @@ private struct VolumeRowView: View {
 
 private struct WriteHistoryRowView: View {
     let alert: WriteAlert
-    let viewModel: DiskGuardViewModel
+    let viewModel: MizanuViewModel
 
     private var isDeletion: Bool {
         alert.kind == .deletion

@@ -1,9 +1,9 @@
 import AppKit
-import DiskGuardCore
+import MizanuCore
 import SwiftUI
 
 struct SettingsView: View {
-    @Bindable var viewModel: DiskGuardViewModel
+    @Bindable var viewModel: MizanuViewModel
     @State private var launchState: LaunchAtLoginState = .disabled
     @State private var launchError: String?
     @State private var newMutedProcess: String = ""
@@ -30,7 +30,7 @@ struct SettingsView: View {
                     && (viewModel.settings.popupMode == .macOSNotification || viewModel.settings.popupMode == .both)
                 {
                     HStack {
-                        Text("Notifications are disabled for DiskGuard in System Settings.")
+                        Text("Notifications are disabled for Mizanu in System Settings.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                         Spacer()
@@ -104,7 +104,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle("Launch DiskGuard at Login", isOn: launchAtLoginBinding)
+                Toggle("Launch Mizanu at Login", isOn: launchAtLoginBinding)
 
                 if launchState == .requiresApproval {
                     HStack {

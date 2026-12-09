@@ -64,10 +64,10 @@ public final class WriteSessionTracker {
     private var deletionSessions: [String: DeletionSession] = [:]
     private var history: [WriteAlert] = []
 
-    public private(set) var settings: DiskGuardSettings
+    public private(set) var settings: MizanuSettings
 
     public init(
-        settings: DiskGuardSettings = DiskGuardSettings(),
+        settings: MizanuSettings = MizanuSettings(),
         resolver: DestinationResolving,
         isProcessAlive: @escaping @Sendable (Int32) -> Bool = { _ in false },
         idleTimeoutSeconds: TimeInterval = 8.0,
@@ -100,7 +100,7 @@ public final class WriteSessionTracker {
         history
     }
 
-    public func updateSettings(_ newSettings: DiskGuardSettings) -> [WriteAlertEvent] {
+    public func updateSettings(_ newSettings: MizanuSettings) -> [WriteAlertEvent] {
         let wasEnabled = self.settings.monitoringEnabled
         self.settings = newSettings
         var events: [WriteAlertEvent] = []

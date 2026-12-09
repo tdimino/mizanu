@@ -42,7 +42,7 @@ public final class FSEventsTracker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
-    private let queue = DispatchQueue(label: "com.diskguard.fsevents", qos: .utility)
+    private let queue = DispatchQueue(label: "com.mizanu.fsevents", qos: .utility)
 
     private var recentEvents: [RecentFileEvent] = []
     private var recentRemovals: [RecentRemovalEvent] = []
