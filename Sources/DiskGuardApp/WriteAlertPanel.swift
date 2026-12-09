@@ -1,0 +1,423 @@
+import AppKit
+import DiskGuardCore
+import SwiftUI
+
+private final class NonActivatingHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class WriteAlertPanelController {
+    private var panel: NonActivatingHUDPanel?
+    private var hostingView: NSHostingView<WriteAlertStackView>?
+    private let viewModel: DiskGuardViewModel
+    private let panelWidth: CGFloat = 408 // 376 card + 16pt shadow padding each side
+
+    private var hideGeneration: Int = 0
+    private var isHiding: Bool = false
+    private var anchoredScreen: NSScreen?
+    nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
+
+    init(viewModel: DiskGuardViewModel) {
+        self.viewModel = viewModel
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel, panel.isVisible else { return }
+                self.anchoredScreen = self.preferredScreen()
+                self.resizeAndPositionIfNeeded(panel)
+            }
+        }
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+    }
+
+    func update(alerts: [WriteAlert]) {
+        if alerts.isEmpty {
+            hide()
+            return
+        }
+
+        // Cancel any in-flight fade-out so newly arrived alerts are never ordered out.
+        hideGeneration &+= 1
+        let wasHiddenOrFading = (panel == nil) || !(panel?.isVisible ?? false) || isHiding
+        isHiding = false
+
+        if panel == nil {
+            createPanel()
+        }
+
+        guard let panel else { return }
+        if wasHiddenOrFading || anchoredScreen == nil {
+            anchoredScreen = preferredScreen()
+        }
+
+        resizeAndPositionIfNeeded(panel)
+
+        if !panel.isVisible {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                panel.animator().alphaValue = 1
+            }
+        } else if panel.alphaValue < 1 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                panel.animator().alphaValue = 1
+            }
+        }
+    }
+
+    func hide() {
+        guard let panel, panel.isVisible, !isHiding else { return }
+        isHiding = true
+        hideGeneration &+= 1
+        let currentGen = hideGeneration
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak panel] in
+            Task { @MainActor in
+                guard let self, self.hideGeneration == currentGen, self.viewModel.visibleHUDAlerts.isEmpty else {
+                    return
+                }
+                self.isHiding = false
+                self.anchoredScreen = nil
+                panel?.orderOut(nil)
+            }
+        })
+    }
+
+    private func createPanel() {
+        let p = NonActivatingHUDPanel(
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 200),
+            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.level = .statusBar
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.ignoresMouseEvents = false
+        p.hidesOnDeactivate = false
+
+        // Keep ONE persistent NSHostingView so SwiftUI preserves @Observable identity,
+        // hover tracking areas, open Menus, and text selections across 1s updates.
+        let root = WriteAlertStackView(viewModel: viewModel) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel, panel.isVisible else { return }
+                self.resizeAndPositionIfNeeded(panel)
+            }
+        }
+        let hosting = NSHostingView(rootView: root)
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = p.contentView?.bounds ?? NSRect(x: 0, y: 0, width: panelWidth, height: 200)
+        p.contentView = hosting
+
+        self.hostingView = hosting
+        self.panel = p
+    }
+
+    private func preferredScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        if let screenAtMouse = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            return screenAtMouse
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func resizeAndPositionIfNeeded(_ panel: NSPanel) {
+        guard let hosting = hostingView else { return }
+        let screen = anchoredScreen ?? preferredScreen()
+        guard let visibleFrame = screen?.visibleFrame else { return }
+
+        hosting.layoutSubtreeIfNeeded()
+        let maxHeight = max(240, visibleFrame.height - 28)
+        let fittingHeight = hosting.fittingSize.height
+        let targetHeight = max(160, min(maxHeight, fittingHeight))
+
+        let marginRight: CGFloat = 2 // shadow padding inside view provides visual inset
+        let marginTop: CGFloat = 6
+        let x = visibleFrame.maxX - panelWidth - marginRight
+        let y = visibleFrame.maxY - targetHeight - marginTop
+        let targetFrame = NSRect(x: x, y: y, width: panelWidth, height: targetHeight)
+
+        if abs(panel.frame.origin.x - targetFrame.origin.x) > 0.5
+            || abs(panel.frame.origin.y - targetFrame.origin.y) > 0.5
+            || abs(panel.frame.size.height - targetFrame.size.height) > 0.5
+        {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+}
+
+struct WriteAlertStackView: View {
+    let viewModel: DiskGuardViewModel
+    let onLayoutChange: () -> Void
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 10) {
+                ForEach(viewModel.visibleHUDAlerts) { alert in
+                    WriteAlertCardView(alert: alert, viewModel: viewModel)
+                        .onHover { hovering in
+                            viewModel.setHovering(alertID: alert.id, isHovering: hovering)
+                        }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 22)
+        }
+        .frame(width: 408)
+        .onChange(of: viewModel.visibleHUDAlerts.count) { _, _ in
+            onLayoutChange()
+        }
+    }
+}
+
+struct WriteAlertCardView: View {
+    let alert: WriteAlert
+    let viewModel: DiskGuardViewModel
+
+    private var isSimulated: Bool {
+        alert.origin.key.pid == 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Top Status Row
+            HStack(spacing: 8) {
+                statusBadge
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Text(ByteFormatting.formatBytes(alert.bytesWritten))
+                        .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+
+                    if alert.state == .active && alert.bytesPerSecond > 0 {
+                        Text("· \(ByteFormatting.formatRate(alert.bytesPerSecond))")
+                            .font(.system(.caption, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Button {
+                    viewModel.dismissHUDAlert(id: alert.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(Color.primary.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help(alert.state == .paused ? "Resume process and dismiss" : "Dismiss")
+            }
+
+            Divider()
+
+            // Origin Section
+            HStack(alignment: .top, spacing: 10) {
+                Image(nsImage: viewModel.icon(for: alert.origin))
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 30, height: 30)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text("ORIGIN")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .tracking(0.6)
+
+                        if alert.origin.key.pid > 0 {
+                            Text("PID \(alert.origin.key.pid)")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            Text("PREVIEW")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Text(alert.origin.name)
+                        .font(.system(.subheadline, weight: .semibold))
+                        .lineLimit(1)
+
+                    if let lineage = alert.origin.lineageSummary {
+                        Text("via \(lineage)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    if let source = alert.origin.sourceSummary {
+                        HStack(spacing: 4) {
+                            Image(systemName: alert.origin.sourceURL != nil ? "globe" : "doc.on.doc")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            Text(source)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.top, 1)
+                    }
+                }
+            }
+
+            // Destination Section
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("DESTINATION")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .tracking(0.6)
+
+                    Text(alert.destination.volumeName)
+                        .font(.system(size: 10, weight: .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Text(alert.destination.displayPath)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.primary.opacity(0.05))
+            )
+
+            if let errorMsg = viewModel.actionError(for: alert.id) {
+                Text(errorMsg)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+
+            // Action Buttons
+            HStack(spacing: 6) {
+                if !alert.destination.primaryPath.isEmpty && !isSimulated {
+                    Button {
+                        viewModel.revealInFinder(path: alert.destination.primaryPath)
+                    } label: {
+                        Label("Reveal", systemImage: "folder")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if alert.origin.key.pid > 0 && alert.state != .completed {
+                    Button {
+                        viewModel.togglePauseProcess(for: alert)
+                    } label: {
+                        Label(
+                            alert.state == .paused ? "Resume" : "Pause",
+                            systemImage: alert.state == .paused ? "play.fill" : "pause.fill"
+                        )
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(alert.state == .paused ? .green : .orange)
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
+                if !isSimulated {
+                    Menu {
+                        Button("Mute \"\(alert.origin.name)\"") {
+                            viewModel.muteProcess(alert.origin)
+                        }
+                        if !alert.destination.directoryPath.isEmpty {
+                            Button("Ignore folder \(ByteFormatting.abbreviateHomePath(alert.destination.directoryPath))") {
+                                viewModel.ignoreFolder(alert.destination)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "bell.slash")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Mute this app or folder")
+                }
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 6)
+    }
+
+    private var statusBadge: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+            Text(statusTitle)
+                .font(.system(size: 10, weight: .bold))
+                .tracking(0.5)
+                .foregroundStyle(statusColor)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(statusColor.opacity(0.14)))
+    }
+
+    private var statusTitle: String {
+        switch alert.state {
+        case .active: return "LARGE WRITE"
+        case .paused: return "PAUSED"
+        case .completed: return "WRITE COMPLETE"
+        }
+    }
+
+    private var statusColor: Color {
+        switch alert.state {
+        case .active: return .orange
+        case .paused: return .yellow
+        case .completed: return .green
+        }
+    }
+
+    private var borderColor: Color {
+        switch alert.state {
+        case .active: return .orange.opacity(0.45)
+        case .paused: return .yellow.opacity(0.45)
+        case .completed: return Color.primary.opacity(0.12)
+        }
+    }
+}
