@@ -63,17 +63,26 @@ final class WriteAlertPanelController {
 
         resizeAndPositionIfNeeded(panel)
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !panel.isVisible {
-            panel.alphaValue = 0
+            panel.alphaValue = reduceMotion ? 1 : 0
             panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                panel.animator().alphaValue = 1
+            if !reduceMotion {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.20
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1
+                }
             }
         } else if panel.alphaValue < 1 {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.15
-                panel.animator().alphaValue = 1
+            if reduceMotion {
+                panel.alphaValue = 1
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.15
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1
+                }
             }
         }
     }
@@ -84,8 +93,16 @@ final class WriteAlertPanelController {
         hideGeneration &+= 1
         let currentGen = hideGeneration
 
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            isHiding = false
+            anchoredScreen = nil
+            panel.orderOut(nil)
+            return
+        }
+
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
@@ -201,6 +218,9 @@ struct WriteAlertCardView: View {
     let alert: WriteAlert
     let viewModel: MizanuViewModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulseActive = false
+
     private var isSimulated: Bool {
         alert.origin.key.pid == 0
     }
@@ -212,7 +232,7 @@ struct WriteAlertCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Top Status Row
-            HStack(spacing: 8) {
+            HStack(spacing: MizanuTokens.spaceSM) {
                 statusBadge
 
                 Spacer()
@@ -221,12 +241,14 @@ struct WriteAlertCardView: View {
                     HStack(spacing: 6) {
                         Text(primaryByteLabel)
                             .font(.system(.callout, design: .rounded).weight(.semibold).monospacedDigit())
-                            .foregroundStyle(isDeletion ? Color.teal : Color.primary)
+                            .foregroundStyle(isDeletion ? MizanuTokens.deletionAccent : Color.primary)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
 
                         if alert.state == .active && alert.bytesPerSecond > 0 {
                             Text("· \(ByteFormatting.formatRate(alert.bytesPerSecond))")
                                 .font(.system(.caption, design: .rounded).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .contentTransition(reduceMotion ? .identity : .numericText())
                         }
                     }
 
@@ -243,10 +265,8 @@ struct WriteAlertCardView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                        .background(Circle().fill(Color.primary.opacity(0.08)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileIconButtonStyle(size: 24, cornerRadius: 12))
                 .help(alert.state == .paused ? "Resume process and dismiss" : "Dismiss")
                 .accessibilityLabel(alert.state == .paused ? "Resume process and dismiss alert" : "Dismiss alert")
             }
@@ -259,7 +279,7 @@ struct WriteAlertCardView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .subtleIconOutline(cornerRadius: MizanuTokens.iconRadius)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
@@ -330,11 +350,11 @@ struct WriteAlertCardView: View {
                     .truncationMode(.middle)
                     .textSelection(.enabled)
             }
-            .padding(8)
+            .padding(MizanuTokens.spaceSM)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isDeletion ? Color.teal.opacity(0.08) : Color.primary.opacity(0.05))
+                RoundedRectangle(cornerRadius: MizanuTokens.hudInnerRadius, style: .continuous)
+                    .fill(isDeletion ? MizanuTokens.deletionAccent.opacity(0.08) : Color.primary.opacity(0.05))
             )
 
             if let errorMsg = viewModel.actionError(for: alert.id) {
@@ -406,22 +426,29 @@ struct WriteAlertCardView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(MizanuTokens.spaceMD)
         .background(
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: MizanuTokens.hudOuterRadius, style: .continuous)
                     .fill(.regularMaterial)
                 if isDeletion {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.teal.opacity(0.06))
+                    RoundedRectangle(cornerRadius: MizanuTokens.hudOuterRadius, style: .continuous)
+                        .fill(MizanuTokens.deletionAccent.opacity(0.06))
                 }
             }
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: MizanuTokens.hudOuterRadius, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 6)
+        .onAppear {
+            if !reduceMotion && alert.state == .active {
+                withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                    pulseActive = true
+                }
+            }
+        }
     }
 
     private var primaryByteLabel: String {
@@ -441,10 +468,12 @@ struct WriteAlertCardView: View {
                 Image(systemName: alert.state == .completed ? "sparkles" : "trash.fill")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(statusColor)
+                    .opacity(alert.state == .active && pulseActive && !reduceMotion ? 0.55 : 1.0)
             } else {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
+                    .opacity(alert.state == .active && pulseActive && !reduceMotion ? 0.45 : 1.0)
             }
             Text(statusTitle)
                 .font(.system(size: 10, weight: .bold))

@@ -18,6 +18,10 @@ struct SettingsView: View {
 
     private let thresholdPresetsMB: [UInt64] = [50, 100, 250, 500, 1000]
 
+    private var exclusionCount: Int {
+        viewModel.settings.mutedProcessNames.count + viewModel.settings.ignoredPathPrefixes.count
+    }
+
     var body: some View {
         TabView(selection: $selectedTab) {
             generalTab
@@ -28,11 +32,15 @@ struct SettingsView: View {
 
             exclusionsTab
                 .tabItem {
-                    Label("Exclusions", systemImage: "bell.slash")
+                    Label(
+                        exclusionCount > 0 ? "Exclusions (\(exclusionCount))" : "Exclusions",
+                        systemImage: "bell.slash"
+                    )
                 }
                 .tag(SettingsTab.exclusions)
         }
-        .frame(minWidth: 500, idealWidth: 520, minHeight: 460, idealHeight: 500)
+        .padding(.top, 4)
+        .frame(minWidth: 500, idealWidth: 520, minHeight: 470, idealHeight: 515)
         .onAppear {
             refreshExternalStates()
         }
@@ -122,7 +130,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Menu Bar & Storage Warnings") {
+            Section {
                 Picker("Menu bar display", selection: $viewModel.settings.menuBarStyle) {
                     ForEach(MenuBarDisplayStyle.allCases) { style in
                         Text(style.rawValue).tag(style)
@@ -183,6 +191,16 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+            } header: {
+                Text("Menu Bar & Storage Warnings")
+            } footer: {
+                HStack {
+                    Text("Mizanu 1.0 · 𐘻𐘍𐘯 MI-ZA-NU")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+                .padding(.top, 4)
             }
         }
         .formStyle(.grouped)
@@ -226,8 +244,9 @@ struct SettingsView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileIconButtonStyle(size: 24, cornerRadius: 5, tint: .red))
                             .accessibilityLabel("Remove muted process \(name)")
                         }
                     }
@@ -292,8 +311,9 @@ struct SettingsView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(TactileIconButtonStyle(size: 24, cornerRadius: 5, tint: .red))
                             .accessibilityLabel("Remove ignored folder \(folder)")
                         }
                     }
